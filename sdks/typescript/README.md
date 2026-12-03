@@ -170,7 +170,9 @@ await idx.documents.get('doc-1');
 await idx.ingest(myDocuments);
 ```
 
-Document ids are percent-encoded in paths, so any id the API accepts works (`'a/b c'`).
+Document ids are percent-encoded in paths, so ids like `'a/b c'` work. The ids `.` and `..`
+cannot be carried in a URL path (URL parsers remove them, even percent-encoded), so the
+single-document calls refuse them; reach such documents with `upsert`, `list` and `deleteMany`.
 `upsert`, `put` and `deleteMany` start an [operation](#operations).
 
 ## Operations

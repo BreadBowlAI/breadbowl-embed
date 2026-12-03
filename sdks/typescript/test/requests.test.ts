@@ -376,6 +376,35 @@ describe('response metadata', () => {
   });
 });
 
+describe('path segments', () => {
+  it('ids are percent-encoded as one segment', async () => {
+    const server = new MockServer().handle(() => ({ body: deleteDocumentResponse() }));
+    const c = makeClient(server);
+    for (const id of ['a/b', 'a?b#c', '...', '%2e%2e', 'é \u{1F44B}', '$&$1']) await c.indexes.documents.delete('kb', id);
+    expect(server.requests.map((r) => r.url.pathname.split('/').at(-1))).toEqual([
+      'a%2Fb',
+      'a%3Fb%23c',
+      '...',
+      '%252e%252e',
+      '%C3%A9%20%F0%9F%91%8B',
+      '%24%26%241',
+    ]);
+    expect(server.requests.every((r) => r.url.pathname.startsWith('/v2/indexes/kb/documents/'))).toBe(true);
+  });
+
+  it('"." and ".." are refused: a URL parser would remove them and address another resource', async () => {
+    const server = new MockServer();
+    const c = makeClient(server);
+    await expect(c.indexes.documents.delete('kb', '..')).rejects.toThrow(/cannot be sent in a URL path; use documents.deleteMany/);
+    await expect(c.indexes.documents.get('kb', '.')).rejects.toThrow(TypeError);
+    await expect(c.indexes.documents.put('kb', '..', { text: 'x' })).rejects.toThrow(TypeError);
+    await expect(c.indexes.delete('..')).rejects.toThrow(TypeError);
+    await expect(c.operations.get('..')).rejects.toThrow(TypeError);
+    await expect(c.indexes.documents.get('kb', 'a\uD800')).rejects.toThrow(/lone surrogate/);
+    expect(server.requests).toHaveLength(0);
+  });
+});
+
 describe('index handle', () => {
   it('binds every index call', async () => {
     const server = new MockServer()

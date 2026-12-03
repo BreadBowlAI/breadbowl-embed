@@ -177,6 +177,25 @@ export function checkWait(wait: number | undefined): number | undefined {
   return wait;
 }
 
+/**
+ * One path segment: percent-encoded, so "/" in a doc_id is sent as %2F. "." and ".." cannot be
+ * sent at all: URL parsers (fetch included) remove them as dot segments, even percent-encoded,
+ * which would address another resource (`DELETE .../documents/..` would reach the index).
+ */
+function pathSegment(name: string, value: string): string {
+  if (value === '.' || value === '..') {
+    throw new TypeError(
+      `${name} ${JSON.stringify(value)} cannot be sent in a URL path; ` +
+        (name === 'doc_id' ? 'use documents.deleteMany({ doc_ids }) or documents.list({ docIdPrefix }) for it' : 'it is not a valid id'),
+    );
+  }
+  try {
+    return encodeURIComponent(value);
+  } catch (err) {
+    throw new TypeError(`${name} is not well-formed Unicode (it has a lone surrogate)`, { cause: err });
+  }
+}
+
 function jsonBody(body: unknown): string {
   return JSON.stringify(body, (_key, value: unknown) => {
     if (typeof value === 'number' && !Number.isFinite(value)) {
@@ -241,8 +260,8 @@ export class APIClientCore {
     const op = OPERATIONS[spec.operation];
     let path: string = op.path;
     for (const [name, value] of Object.entries(spec.pathParams ?? {})) {
-      // One path segment each: "/" in a doc_id is sent as %2F.
-      path = path.replace(`{${name}}`, encodeURIComponent(value));
+      const segment = pathSegment(name, value);
+      path = path.replace(`{${name}}`, () => segment);
     }
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(spec.query ?? {})) {
