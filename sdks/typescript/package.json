@@ -1,7 +1,7 @@
 {
   "name": "@breadbowl/embed",
-  "version": "0.1.0",
-  "description": "TypeScript client for the BreadBowl Embed (bb-embed v1.3) HTTP API: encode, score, managed indexes and search, with the model's raw slot data.",
+  "version": "0.2.0",
+  "description": "TypeScript client for the BreadBowl Embed v2 HTTP API: encoding, reranking, managed indexes, search, operations and bulk ingestion, with the models' raw slot data.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript#readme",
   "repository": {
@@ -31,6 +31,16 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./node": {
+      "import": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      },
+      "require": {
+        "types": "./dist/node.d.cts",
+        "default": "./dist/node.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -43,8 +53,10 @@
     "breadbowl",
     "bb-embed",
     "embeddings",
+    "reranking",
     "retrieval",
-    "search"
+    "search",
+    "vector-search"
   ],
   "scripts": {
     "generate": "pnpm run generate:types && pnpm run generate:fixtures",
@@ -61,6 +73,7 @@
     "@eslint/js": "^9.39.5",
     "@types/node": "^24.19.2",
     "ajv": "^8.20.0",
+    "esbuild": "^0.27.7",
     "eslint": "^9.39.5",
     "openapi-typescript": "^7.13.0",
     "tsup": "^8.5.1",

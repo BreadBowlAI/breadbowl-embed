@@ -1,4 +1,5 @@
-// Transport: fetch, per-attempt timeouts, bounded retries, idempotency keys, response metadata.
+// Transport: fetch, per-attempt timeouts, bounded retries, idempotency keys, `Prefer: wait`,
+// response metadata.
 import {
   APIConnectionError,
   APIResponseError,
@@ -16,26 +17,28 @@ export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
 export interface ClientOptions {
   /**
-   * Account API key. Defaults to `BREADBOWL_API_KEY` in server runtimes (Node, Bun, Deno).
+   * Organization API key. Defaults to `BREADBOWL_API_KEY` in server runtimes (Node, Bun, Deno).
    * Pass `null` to send no `Authorization` header, e.g. to a same-origin proxy that adds it.
-   * Never ship an account key to a browser; see the README.
+   * Never ship a key to a browser; see the README.
    */
   apiKey?: string | null | undefined;
-  /** Defaults to `BREADBOWL_BASE_URL` or the hosted service. Set it for self-hosted deployments. */
+  /**
+   * Defaults to `BREADBOWL_BASE_URL` (server runtimes) or `https://embed.breadbowl.ai`. Set it
+   * for self-hosted deployments or a proxy.
+   */
   baseURL?: string | undefined;
   /** A `fetch` implementation (default: the global one). */
   fetch?: FetchLike | undefined;
-  /** Per-attempt timeout in milliseconds (default 60 000). */
-  timeoutMs?: number | undefined;
   /**
-   * Per-attempt timeout for `upsertDocuments` (default 180 000). Upserts are encoded at about
-   * 3 chunks/s on the hosted CPU, so a full request can take over a minute.
+   * Per-attempt timeout in milliseconds (default 60 000). A request sent with `wait: N` gets at
+   * least N seconds plus a margin.
    */
-  upsertTimeoutMs?: number | undefined;
+  timeoutMs?: number | undefined;
   /** Retries after the first attempt (default 2). */
   maxRetries?: number | undefined;
   /** A `Retry-After` longer than this is not waited for; the error is thrown (default 60 000). */
   maxRetryWaitMs?: number | undefined;
+  /** Headers sent with every request. */
   defaultHeaders?: Record<string, string> | undefined;
   /** Allow an API key in a browser page. Off by default; only for keys that are safe to expose. */
   dangerouslyAllowBrowser?: boolean | undefined;
@@ -43,14 +46,29 @@ export interface ClientOptions {
 
 export interface RequestOptions {
   signal?: AbortSignal | undefined;
+  /** Per-attempt timeout for this call, in milliseconds. */
   timeoutMs?: number | undefined;
+  /** Retries after the first attempt, for this call. */
   maxRetries?: number | undefined;
+  /** Extra headers for this call (for example `x-request-id` or `traceparent`). */
   headers?: Record<string, string> | undefined;
 }
 
 export interface MutationOptions extends RequestOptions {
-  /** Reused on every retry of this call. Default: a fresh UUID per call. */
+  /**
+   * Sent as `Idempotency-Key` and reused on every retry of this call. Default: a fresh UUID per
+   * call. 1–255 printable ASCII characters.
+   */
   idempotencyKey?: string | undefined;
+}
+
+export interface OperationRequestOptions extends MutationOptions {
+  /**
+   * Wait up to this many seconds (0–60) for the operation to finish before the server answers
+   * (`Prefer: wait=N`). The result is the finished operation, or the operation as it stands
+   * when the time is up; `operations.wait()` waits for the rest.
+   */
+  wait?: number | undefined;
 }
 
 export interface ResponseMeta {
@@ -60,6 +78,8 @@ export interface ResponseMeta {
   idempotencyKey: string | null;
   /** `true` when the server replayed a stored response for this `Idempotency-Key`. */
   idempotentReplayed: boolean;
+  /** Seconds from `Retry-After` (on a `202` operation: when to poll it again). */
+  retryAfter: number | null;
 }
 
 /** A response body plus non-enumerable `requestId` and `meta` (not serialized by JSON.stringify). */
@@ -71,12 +91,16 @@ export function attachMeta<T extends object>(body: T, meta: ResponseMeta): WithM
   return body as WithMeta<T>;
 }
 
+export type QueryValue = string | number | boolean | undefined;
+
 export interface CallSpec {
   operation: OperationId;
   pathParams?: Record<string, string>;
-  query?: Record<string, string | number | boolean | undefined>;
+  query?: Record<string, QueryValue>;
   body?: unknown;
   idempotencyKey?: string;
+  /** Seconds for `Prefer: wait=N`. */
+  waitSeconds?: number;
   /** Non-2xx statuses whose body is a result rather than an error (readyz's 503). */
   acceptStatuses?: readonly number[];
 }
@@ -84,8 +108,8 @@ export interface CallSpec {
 /**
  * probe: health checks report the current state and are never retried. Everything else follows
  * the contract's retry guidance. Mutations carry one Idempotency-Key for all attempts; encode,
- * score and search store nothing and only 2xx responses are billed, so a failed attempt can be
- * retried without double billing.
+ * rerank, tokenize and search store nothing and only 2xx responses are billed, so a failed
+ * attempt can be retried without double billing.
  */
 type RetryKind = 'probe' | 'retry';
 
@@ -95,11 +119,18 @@ function retryKind(operation: OperationId): RetryKind {
 
 const INITIAL_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 8000;
+/** Added to `Prefer: wait=N` for the per-attempt timeout, so a long wait is not cut short. */
+const WAIT_TIMEOUT_MARGIN_MS = 15_000;
+export const MAX_WAIT_SECONDS = 60;
+const IDEMPOTENCY_KEY = /^[!-~]{1,255}$/;
 
+/** Seconds from a `Retry-After` value (delta-seconds or an HTTP-date), or null. */
 export function parseRetryAfter(value: string | null): number | null {
   if (value === null) return null;
   const trimmed = value.trim();
   if (/^\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  // Otherwise an HTTP date ("Wed, 21 Oct 2015 07:28:00 GMT"); Date.parse alone accepts "-1".
+  if (!/^[A-Za-z]{3},/.test(trimmed)) return null;
   const when = Date.parse(trimmed);
   if (Number.isNaN(when)) return null;
   return Math.max(0, (when - Date.now()) / 1000);
@@ -131,9 +162,19 @@ function readEnv(name: string): string | undefined {
   }
 }
 
+/** A browser page or a web worker (where an API key would be readable by anyone). */
 export function isBrowser(): boolean {
-  const g = globalThis as { document?: unknown; window?: unknown };
-  return typeof g.window !== 'undefined' && typeof g.document !== 'undefined';
+  const g = globalThis as { document?: unknown; window?: unknown; importScripts?: unknown };
+  return (typeof g.window !== 'undefined' && typeof g.document !== 'undefined') || typeof g.importScripts === 'function';
+}
+
+/** Validate a `wait` option: an integer number of seconds, 0–60. */
+export function checkWait(wait: number | undefined): number | undefined {
+  if (wait === undefined) return undefined;
+  if (!Number.isInteger(wait) || wait < 0 || wait > MAX_WAIT_SECONDS) {
+    throw new RangeError(`wait must be an integer number of seconds from 0 to ${MAX_WAIT_SECONDS}, got ${String(wait)}`);
+  }
+  return wait;
 }
 
 function jsonBody(body: unknown): string {
@@ -149,13 +190,14 @@ export class APIClientCore {
   readonly apiKey: string | null;
   readonly baseURL: string;
   readonly timeoutMs: number;
-  readonly upsertTimeoutMs: number;
   readonly maxRetries: number;
   readonly maxRetryWaitMs: number;
   readonly defaultHeaders: Readonly<Record<string, string>>;
   protected readonly fetchImpl: FetchLike;
-  /** @internal Sleep used between retries; tests replace it. */
+  /** @internal Sleep used between retries and polls; tests replace it. */
   _sleep: (ms: number, signal?: AbortSignal) => Promise<void> = sleep;
+  /** @internal Clock used by `operations.wait`; tests replace it. */
+  _now: () => number = () => Date.now();
 
   constructor(options: ClientOptions = {}) {
     const browser = isBrowser();
@@ -168,7 +210,7 @@ export class APIClientCore {
           'Pass { apiKey: null } only when a proxy adds the key for you.',
       );
     }
-    if (apiKey !== null && browser && !options.dangerouslyAllowBrowser) {
+    if (apiKey !== null && browser && options.dangerouslyAllowBrowser !== true) {
       throw new BreadBowlError(
         'Refusing to use an API key in a browser: anyone can read it from the page. Call the API ' +
           'from your server, or use { apiKey: null } with a proxy. Set dangerouslyAllowBrowser: true ' +
@@ -179,15 +221,16 @@ export class APIClientCore {
       throw new BreadBowlError('No fetch implementation in this runtime; pass { fetch }.');
     }
     this.apiKey = apiKey;
-    this.baseURL = (options.baseURL ?? readEnv('BREADBOWL_BASE_URL') ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+    const baseURL = options.baseURL ?? (browser ? undefined : readEnv('BREADBOWL_BASE_URL')) ?? DEFAULT_BASE_URL;
+    this.baseURL = baseURL.replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? 60_000;
-    this.upsertTimeoutMs = options.upsertTimeoutMs ?? 180_000;
     this.maxRetries = options.maxRetries ?? 2;
     this.maxRetryWaitMs = options.maxRetryWaitMs ?? 60_000;
     this.defaultHeaders = { ...(options.defaultHeaders ?? {}) };
     // Call through globalThis so a browser's fetch keeps its `this`.
     this.fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
-    if (this.maxRetries < 0) throw new RangeError('maxRetries must be >= 0');
+    if (!Number.isInteger(this.maxRetries) || this.maxRetries < 0) throw new RangeError('maxRetries must be an integer >= 0');
+    if (!(this.timeoutMs > 0)) throw new RangeError('timeoutMs must be > 0');
   }
 
   newIdempotencyKey(): string {
@@ -217,6 +260,7 @@ export class APIClientCore {
     if (op.authenticated && this.apiKey !== null) headers.set('Authorization', `Bearer ${this.apiKey}`);
     if (spec.body !== undefined) headers.set('Content-Type', 'application/json');
     if (spec.idempotencyKey !== undefined) headers.set('Idempotency-Key', spec.idempotencyKey);
+    if (spec.waitSeconds !== undefined) headers.set('Prefer', `wait=${spec.waitSeconds}`);
     for (const [k, v] of Object.entries(options.headers ?? {})) headers.set(k, v);
     return headers;
   }
@@ -238,12 +282,9 @@ export class APIClientCore {
     if (!('error' in failure)) return this.backoff(attempt);
     const { status, code, retryAfter } = failure.error;
     let retryable: boolean;
-    if (status === 429) retryable = code !== 'usage_limit_exceeded'; // that one resets next month
-    else if (status === 409) {
-      retryable =
-        code === 'idempotency_request_in_progress' ||
-        (code === 'index_not_ready' && failure.error.detailsFor('index_not_ready')?.status === 'creating');
-    } else retryable = status === 500 || status === 502 || status === 503 || status === 504;
+    if (status === 429) retryable = code !== 'usage_limit_exceeded'; // that one resets next period
+    else if (status === 409) retryable = code === 'idempotency_request_in_progress';
+    else retryable = status === 500 || status === 502 || status === 503 || status === 504;
     if (!retryable) return null;
     if (retryAfter !== null) {
       const ms = retryAfter * 1000;
@@ -289,12 +330,20 @@ export class APIClientCore {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- the caller names the contract type of the body
   async request<T>(spec: CallSpec, options: RequestOptions = {}): Promise<{ body: T; meta: ResponseMeta }> {
     const op = OPERATIONS[spec.operation];
+    if (spec.idempotencyKey !== undefined && !IDEMPOTENCY_KEY.test(spec.idempotencyKey)) {
+      throw new TypeError('idempotencyKey must be 1-255 printable ASCII characters without spaces');
+    }
+    if (spec.waitSeconds !== undefined && !op.prefer) {
+      throw new TypeError(`${spec.operation} does not accept wait`);
+    }
     const url = this.buildURL(spec);
     const headers = this.buildHeaders(spec, options);
     const body = spec.body === undefined ? undefined : jsonBody(spec.body);
     const kind = retryKind(spec.operation);
     const maxRetries = options.maxRetries ?? this.maxRetries;
-    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const timeoutMs =
+      options.timeoutMs ??
+      Math.max(this.timeoutMs, spec.waitSeconds === undefined ? 0 : spec.waitSeconds * 1000 + WAIT_TIMEOUT_MARGIN_MS);
     const userSignal = options.signal;
 
     for (let attempt = 0; ; attempt++) {
@@ -341,6 +390,7 @@ export class APIClientCore {
         headers: response.headers,
         idempotencyKey: spec.idempotencyKey ?? null,
         idempotentReplayed: response.headers.get('idempotent-replayed')?.toLowerCase() === 'true',
+        retryAfter: parseRetryAfter(response.headers.get('retry-after')),
       };
       if (response.ok || spec.acceptStatuses?.includes(response.status)) {
         let parsed: unknown;
@@ -371,11 +421,11 @@ export class APIClientCore {
 }
 
 // A function, so control-flow narrowing does not assume `aborted` is unchanged across awaits.
-function isAborted(signal: AbortSignal | undefined): boolean {
+export function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new APIUserAbortError('request aborted', { cause: signal.reason }));

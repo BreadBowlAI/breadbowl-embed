@@ -56,7 +56,7 @@ export interface TokenAttribution {
 export interface AttributionOptions {
   query?: Pick<TextEncoding, 'attention' | 'tokens'> | null | undefined;
   document?: Pick<TextEncoding, 'attention' | 'tokens'> | null | undefined;
-  /** Weights and tau_k (`ScoreResponse.scoring` or the index's `search_profile.scoring`). */
+  /** Weights and tau_k (`RerankResponse.scoring` or the index's `search_profile.scoring`). */
   scoring?: Pick<ScoringParameters, 'tau_k' | 'routing_weight' | 'value_weight'> | null | undefined;
   coupling?: Coupling | undefined;
   queryText?: string | undefined;
