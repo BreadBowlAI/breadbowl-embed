@@ -459,6 +459,8 @@ paths:
           description: One entry per input, in request order.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/TokenizeResponse'}
@@ -509,6 +511,8 @@ paths:
           description: The new index.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
             Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
           content:
             application/json:
@@ -717,6 +721,8 @@ paths:
           description: 'The operation finished within `Prefer: wait`.'
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
             Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
             Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
           content:
@@ -728,6 +734,8 @@ paths:
           description: The operation is queued or running.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
             Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
             Location: {$ref: '#/components/headers/OperationLocation'}
             Retry-After: {$ref: '#/components/headers/RetryAfterPoll'}
@@ -881,6 +889,8 @@ paths:
           description: The operation finished.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
             Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
             Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
           content:
@@ -890,6 +900,8 @@ paths:
           description: The operation is still queued or running.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
             Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
             Location: {$ref: '#/components/headers/OperationLocation'}
             Retry-After: {$ref: '#/components/headers/RetryAfterPoll'}
@@ -1065,6 +1077,8 @@ paths:
           description: Results, best first.
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SearchResponse'}

@@ -6,7 +6,7 @@ Do not edit by hand; run ``python scripts/generate_types.py``.
 from typing import Any, Dict, List, Literal, NamedTuple, NotRequired, Optional, Tuple, TypedDict, Union
 
 SPEC_VERSION = '2.0.0'
-SPEC_SHA256 = '4cf8d92035937faf6e3cf85d6ff20009ec1d834d1b1b3ebbc3b688506e205bbc'
+SPEC_SHA256 = '5d183cd6dac69a8f9d1c7e49cb3fb1a83e44c4fd94cd6daf17d4f9f46e1ed861'
 SPEC_LICENSE = 'Apache-2.0'
 DEFAULT_BASE_URL = 'https://embed.breadbowl.ai'
 
