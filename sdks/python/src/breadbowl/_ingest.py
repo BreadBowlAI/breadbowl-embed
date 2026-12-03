@@ -87,7 +87,7 @@ class IngestFailure:
 
     doc_id: str | None
     code: str
-    """``failed`` item codes from the server (``metadata_invalid``, ``encoding_failed``, ...),
+    """``failed`` item codes from the server (``document_invalid``, ``encoding_failed``, ...),
     or a local one: ``invalid_document``, ``invalid_json``, ``document_too_large``,
     ``validation_error``, ``payload_too_large``."""
     message: str

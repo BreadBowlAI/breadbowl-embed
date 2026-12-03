@@ -130,7 +130,7 @@ class FakeService {
         attempts: 1,
         chunk_count: failed ? null : 1,
         input_tokens: failed || unchanged ? null : 10,
-        error: failed ? { code: 'metadata_invalid', message: `${d.doc_id}: bad metadata`, retryable: false } : null,
+        error: failed ? { code: 'quota_exceeded', message: `${d.doc_id}: bad metadata`, retryable: false } : null,
         updated_at: '2026-12-03T10:00:01Z',
       };
     });
@@ -394,8 +394,8 @@ describe('failed items', () => {
     const result = await fake.client().ingest('kb', input);
     expect(result.counts).toEqual({ upserted: 4, unchanged: 1, failed: 2 });
     expect(result.failed.map((f) => [f.position, f.docId, f.error.code, f.operationId])).toEqual([
-      [1, 'bad-1', 'metadata_invalid', result.operationIds[0]],
-      [5, 'bad-5', 'metadata_invalid', result.operationIds[1]],
+      [1, 'bad-1', 'quota_exceeded', result.operationIds[0]],
+      [5, 'bad-5', 'quota_exceeded', result.operationIds[1]],
     ]);
     expect(result.checkpoint.counts).toEqual(result.counts);
   });

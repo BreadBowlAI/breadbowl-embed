@@ -6,7 +6,7 @@ Do not edit by hand; run ``python scripts/generate_types.py``.
 from typing import Any, Dict, List, Literal, NamedTuple, NotRequired, Optional, Tuple, TypedDict, Union
 
 SPEC_VERSION = '2.0.0'
-SPEC_SHA256 = 'df2eef986a05602f26aaae6a4e59749fc88fb67bf794e5f11329d3c5aedf175d'
+SPEC_SHA256 = '4cf8d92035937faf6e3cf85d6ff20009ec1d834d1b1b3ebbc3b688506e205bbc'
 SPEC_LICENSE = 'Apache-2.0'
 DEFAULT_BASE_URL = 'https://embed.breadbowl.ai'
 
@@ -110,7 +110,7 @@ class TokenizeRequest(TypedDict):
 
 
 class ChunkingConfig(TypedDict):
-    """Token-window chunking. `max_tokens` may not exceed the model's `document_max_tokens` (its default); `overlap_tokens` must be less than `max_tokens`."""
+    """The contract's ``ChunkingConfig`` schema."""
 
     strategy: NotRequired["Literal['token_window']"]
     max_tokens: NotRequired['int']
@@ -171,7 +171,7 @@ class FloatTensor(TypedDict):
 
 
 class DocumentInput(TypedDict):
-    """A document to upsert: `text` to be chunked and encoded, or `chunks` you encoded yourself (with `text` optionally, for stored text and offsets)."""
+    """A document to upsert: `text` to be chunked and encoded, or `chunks` you encoded yourself (with `text` optionally, for stored text and offsets). At least one of `text` and `chunks` is required (422 `validation_error` otherwise)."""
 
     doc_id: 'DocId'
     text: NotRequired['DocumentText']
@@ -188,7 +188,7 @@ class UpsertDocumentsRequest(TypedDict):
 
 
 class PutDocumentRequest(TypedDict):
-    """The contract's ``PutDocumentRequest`` schema."""
+    """At least one of `text` and `chunks` is required (422 `validation_error` otherwise)."""
 
     text: NotRequired['DocumentText']
     metadata: NotRequired['Metadata']

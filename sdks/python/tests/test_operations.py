@@ -158,18 +158,18 @@ def test_cancel_of_a_finished_operation(api: MockAPI, client: BreadBowl) -> None
 
 
 def test_failed_items_inline(api: MockAPI, client: BreadBowl) -> None:
-    items = [item_body(0, "a"), item_body(1, "b", "failed", "metadata_invalid")]
+    items = [item_body(0, "a"), item_body(1, "b", "failed", "document_invalid")]
     api.add(operation_body("completed", items=items, upserted=1, failed=1))
     op = client.indexes.documents.upsert(
         INDEX_ID, [{"doc_id": "a", "text": "x"}, {"doc_id": "b", "text": "y"}], wait=10
     )
     failed = op.failed_items()
-    assert [(i.doc_id, i.error.code if i.error else None) for i in failed] == [("b", "metadata_invalid")]
+    assert [(i.doc_id, i.error.code if i.error else None) for i in failed] == [("b", "document_invalid")]
     assert len(api.requests) == 1  # no paging needed
     with pytest.raises(OperationFailedError) as info:
         op.raise_for_failures()
     assert info.value.failed_items == failed and "1 of 2 items failed" in str(info.value)
-    assert "b (metadata_invalid)" in str(info.value)
+    assert "b (document_invalid)" in str(info.value)
 
 
 def test_failed_items_are_paged_when_not_inline(api: MockAPI, client: BreadBowl) -> None:

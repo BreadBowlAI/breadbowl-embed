@@ -1143,6 +1143,12 @@ paths:
           headers:
             x-request-id: {$ref: '#/components/headers/RequestId'}
             Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
+            Retry-After:
+              description: Present while the operation is `queued` or `running`; seconds until polling again is useful.
+              schema:
+                type: integer
+                minimum: 1
+                examples: [2]
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Operation'}
@@ -1373,7 +1379,7 @@ paths:
       tags: [Account]
       summary: Create an API key
       description: |
-        Creates a key and returns its secret once. `scopes` defaults to the calling key's scopes and may not include a scope the calling key lacks (422 `scope_not_grantable`). A retry with the same `Idempotency-Key` returns 409 `idempotency_request_in_progress` while running and, once done, the key without its secret.
+        Creates a key and returns its secret once. `scopes` defaults to the calling key's scopes and may not include a scope the calling key lacks (422 `scope_not_grantable`). A retry with the same `Idempotency-Key` by the same calling key returns 409 `idempotency_request_in_progress` while running and, once done, the same response with the same secret (kept encrypted until the idempotency key expires), so a client that lost the response can recover the key. Idempotency keys of this operation and `rotateApiKey` are scoped to the calling API key, not the organization.
 
         Required scope: `keys:manage`.
       security:
@@ -1540,7 +1546,7 @@ paths:
       tags: [Account]
       summary: Rotate an API key
       description: |
-        Creates a replacement key with the same name, scopes and limits and returns its secret once. The old key is revoked at once, or after `grace_period_seconds` (at most 7 days).
+        Creates a replacement key with the same name, scopes and limits and returns its secret once. The old key is revoked at once, or after `grace_period_seconds` (at most 7 days). A retry with the same `Idempotency-Key` by the same calling key returns the same replacement and secret.
 
         Required scope: `keys:manage`.
       security:
@@ -1647,7 +1653,7 @@ components:
       required: false
       schema:
         type: string
-        examples: [Thu, 01 Apr 2027 00:00:00 GMT]
+        examples: ['Thu, 01 Apr 2027 00:00:00 GMT']
 
   parameters:
     IdempotencyKey:
@@ -1720,10 +1726,7 @@ components:
         The caller's document identifier, percent-encoded as a single path segment (a `/` in the
         id is sent as `%2F`).
       schema:
-        type: string
-        minLength: 1
-        maxLength: 255
-        examples: [doc-1]
+        $ref: '#/components/schemas/DocId'
     DocIdPrefix:
       name: doc_id_prefix
       in: query
@@ -1739,8 +1742,9 @@ components:
       required: false
       description: >-
         Comma-separated parts to add: `chunks` (offsets and token counts), `text` (indexes with
-        `text_retention: store`; adds chunk texts too when `chunks` is requested), `vectors`
-        (stored slots of each chunk; implies `chunks`).
+        `text_retention: store`, 422 `validation_error` otherwise; adds chunk texts too when
+        `chunks` is requested; absent for a document upserted without text), `vectors` (stored
+        slots of each chunk; implies `chunks`).
       schema:
         type: string
         pattern: '^(chunks|text|vectors)(,(chunks|text|vectors))*$'
@@ -2882,9 +2886,14 @@ components:
       maxLength: 1048576
     DocId:
       type: string
-      description: The caller's document identifier, unique within an index.
+      description: >-
+        The caller's document identifier, unique within an index: 1 to 255 characters, any
+        except `.` and `..` on their own, which URL parsers remove as dot segments even when
+        percent-encoded (so the document could not be addressed in a path).
       minLength: 1
       maxLength: 255
+      not:
+        enum: ['.', '..']
       examples: [doc-1]
     MetadataKey:
       type: string
@@ -2910,9 +2919,12 @@ components:
     MetadataSchema:
       type: object
       description: >-
-        Optional declared types of metadata fields. Declared fields are type-checked on upsert (a
-        mismatch fails that document with `metadata_invalid`), checked in filters and indexed for
-        fast filtering. Undeclared fields are stored and can still be filtered.
+        Optional declared types of metadata fields. A document whose declared field has another
+        type is refused when it is sent (422 `validation_error`, issue path at the document's
+        `metadata`). A filter condition on a declared field must use a value of that type, and
+        `gt`/`gte`/`lt`/`lte` a `number` field (otherwise 422 `unsupported_filter`). Declared
+        fields are indexed for fast filtering. Undeclared fields are stored and can still be
+        filtered, without type checks.
       maxProperties: 64
       propertyNames:
         $ref: '#/components/schemas/MetadataKey'
@@ -2956,10 +2968,18 @@ components:
       enum: [eq, ne, in, nin, gt, gte, lt, lte, exists]
     Filter:
       description: |
-        A metadata filter: a condition, or `and`/`or`/`not` over filters (nesting depth at most 4,
-        at most `limits.max_filter_conditions` conditions in total).
+        A metadata filter: a condition, or `and`/`or`/`not` over filters. `and`/`or`/`not` nest at
+        most 4 deep (a single condition is depth 0) and a filter holds at most
+        `limits.max_filter_conditions` conditions in total; otherwise 422 `unsupported_filter`
+        (the count error's `path` is the filter's root).
 
-        * `eq`, `ne`: `value` is a scalar. Numbers compare by value, strings exactly.
+        Every error in a filter (structure, operator, value, or a value of the wrong type for a
+        field the index's `metadata_schema` declares) is 422 `unsupported_filter`, never
+        `validation_error`. `details.path` is the JSON path of the offending part, down to
+        `field`, `op`, `value` or an element of `value`; `details.reason` says what is wrong.
+
+        * `eq`, `ne`: `value` is a scalar. Numbers compare by value as IEEE-754 doubles (integers
+          beyond 2^53 do not compare exactly), strings exactly (no case or Unicode folding).
         * `in`, `nin`: `value` is an array of 1–100 scalars.
         * `gt`, `gte`, `lt`, `lte`: `value` is a number.
         * `exists`: `value` is a boolean; `true` matches documents that have the field.
@@ -3432,7 +3452,11 @@ components:
       additionalProperties: false
       description: >-
         Token-window chunking. `max_tokens` may not exceed the model's `document_max_tokens`
-        (its default); `overlap_tokens` must be less than `max_tokens`.
+        (its default), whatever the schema maximum below; `overlap_tokens` must be less than
+        `max_tokens` and `minimum_chunk_tokens` may not exceed it. Otherwise 422
+        `validation_error`. Chunk offsets are code-point offsets into the text as sent; characters
+        that produce no tokens at a window boundary (some whitespace, a combining mark after
+        normalization) can fall outside every chunk.
       properties:
         strategy:
           type: string
@@ -3635,11 +3659,9 @@ components:
       additionalProperties: false
       description: >-
         A document to upsert: `text` to be chunked and encoded, or `chunks` you encoded yourself
-        (with `text` optionally, for stored text and offsets).
+        (with `text` optionally, for stored text and offsets). At least one of `text` and
+        `chunks` is required (422 `validation_error` otherwise).
       required: [doc_id]
-      anyOf:
-        - required: [text]
-        - required: [chunks]
       properties:
         doc_id:
           $ref: '#/components/schemas/DocId'
@@ -3676,9 +3698,7 @@ components:
     PutDocumentRequest:
       type: object
       additionalProperties: false
-      anyOf:
-        - required: [text]
-        - required: [chunks]
+      description: At least one of `text` and `chunks` is required (422 `validation_error` otherwise).
       properties:
         text:
           $ref: '#/components/schemas/DocumentText'
@@ -3855,10 +3875,15 @@ components:
         code:
           type: string
           description: >-
-            `encoding_failed`, `storage_failed` (retryable); `metadata_invalid`,
-            `document_empty`, `quota_exceeded`, `invalid_vectors`, `index_deleted` (not
-            retryable). New codes may appear.
-          examples: [metadata_invalid]
+            Retried by the service before the item fails, and retryable by sending the
+            document again: `encoding_failed` (the model worker was unavailable),
+            `storage_failed` (the vector store was unavailable), `internal_error`. Not
+            retryable as sent: `document_empty` (no text to encode), `document_invalid` (the
+            model refused the text), `quota_exceeded`, `usage_limit_exceeded`,
+            `model_unavailable` (the index's model is no longer served), `index_deleted`,
+            `cancelled`, `payload_unavailable` (the queued document could not be read). New
+            codes may appear.
+          examples: [quota_exceeded]
         message:
           type: string
         retryable:
@@ -4017,7 +4042,8 @@ components:
     SearchInclude:
       type: string
       description: >-
-        `metadata`: document metadata. `text`: the chunk's text (indexes that store text).
+        `metadata`: document metadata. `text`: the chunk's text (indexes with `text_retention:
+        store`, 422 `validation_error` otherwise).
         `explanation`: the four explanation tensors. `vectors`: the chunk's stored slots.
         `attention`: query tokens and attention (text queries only).
       enum: [metadata, text, explanation, vectors, attention]
@@ -4104,6 +4130,9 @@ components:
           $ref: '#/components/schemas/TextEncoding'
         results:
           type: array
+          description: >-
+            Best first: by `score` descending, then `doc_id` and `chunk_index` ascending. The cut of
+            the candidates to `candidate_k` by routing score breaks ties the same way.
           items:
             $ref: '#/components/schemas/SearchResult'
         usage:
@@ -4692,8 +4721,8 @@ components:
             chunk_count: null
             input_tokens: null
             error:
-              code: metadata_invalid
-              message: 'metadata.year: expected number'
+              code: quota_exceeded
+              message: The index may hold at most 100000 chunks; it holds 99999 and this document needs 3
               retryable: false
             updated_at: '2026-12-03T10:00:00.300Z'
     DocumentExample:

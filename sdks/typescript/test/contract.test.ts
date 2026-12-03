@@ -53,7 +53,8 @@ suite('contract agreement', () => {
     expect(encode({ input: 'x', input_type: 'passage' })).toBe(false);
     const doc = validator('/components/schemas/DocumentInput');
     expect(doc({ doc_id: 'a', text: 't' })).toBe(true);
-    expect(doc({ doc_id: 'a' })).toBe(false); // text or chunks is required
+    expect(doc({ text: 't' })).toBe(false); // doc_id is required (text or chunks: checked by the server)
+    expect(doc({ doc_id: 'a', text: 't', extra: 1 })).toBe(false);
     const del = validator('/components/schemas/DeleteDocumentsRequest');
     expect(del({ doc_ids: ['a'] })).toBe(true);
     expect(del({ doc_ids: ['a'], filter: { field: 'a', op: 'exists', value: true } })).toBe(false);

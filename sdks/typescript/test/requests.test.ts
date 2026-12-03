@@ -223,7 +223,7 @@ const CASES: Case[] = [
     response: page(operationItems().filter((i) => i.status === 'failed')),
     path: `/v2/operations/${OP_ID}/items`,
     query: { status: 'failed', limit: '100' },
-    check: (p: Page<any>) => expect(p.data[0].error.code).toBe('metadata_invalid'),
+    check: (p: Page<any>) => expect(p.data[0].error.code).toBe('quota_exceeded'),
   },
   {
     operation: 'cancelOperation',

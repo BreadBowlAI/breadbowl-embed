@@ -346,12 +346,12 @@ def test_checkpoint_of_another_index_is_refused(tmp_path: Path) -> None:
 
 def test_failed_items_are_collected() -> None:
     server = FakeServer()
-    server.fail_ids = {"d0003": "metadata_invalid", "d0017": "encoding_failed"}
+    server.fail_ids = {"d0003": "document_invalid", "d0017": "encoding_failed"}
     client, _ = make_client(server)
     result = client.ingest("kb", docs(20), batch_size=10)
     assert result.failed == 2 and result.upserted == 18 and not result.ok
     assert [(f.doc_id, f.code, f.position) for f in result.failures] == [
-        ("d0003", "metadata_invalid", 3),
+        ("d0003", "document_invalid", 3),
         ("d0017", "encoding_failed", 17),
     ]
     assert all(f.operation_id in result.operation_ids for f in result.failures)

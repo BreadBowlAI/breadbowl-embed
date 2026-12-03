@@ -53,7 +53,7 @@ describe('Prefer: wait on operation-creating calls', () => {
     expect(op.meta.status).toBe(200);
     expect(isFinished(op)).toBe(true);
     expect(isSuccessful(op)).toBe(false);
-    expect(op.items?.[1]?.error?.code).toBe('metadata_invalid');
+    expect(op.items?.[1]?.error?.code).toBe('quota_exceeded');
   });
 
   it('202: still running, with Location and Retry-After', async () => {
@@ -194,7 +194,7 @@ describe('operations.wait', () => {
     expect(err).toBeInstanceOf(OperationFailedError);
     const failed = err as OperationFailedError;
     expect(failed.operation.id).toBe(OP_ID);
-    expect(failed.failedItems.map((i) => [i.position, i.doc_id, i.error?.code])).toEqual([[1, 'doc-2', 'metadata_invalid']]);
+    expect(failed.failedItems.map((i) => [i.position, i.doc_id, i.error?.code])).toEqual([[1, 'doc-2', 'quota_exceeded']]);
     expect(failed.message).toContain('1 failed item of 2');
     expect(server.requests).toHaveLength(1); // the items were inline
   });
