@@ -1,7 +1,8 @@
-// Typed errors mapped from the contract's {error: {code, message}} envelope. The shape of
-// `details` per code comes from the contract's x-error-details (generated ErrorDetailsByCode).
+// Typed errors mapped from the contract's {error: {code, message, issues?, details?}} envelope.
+// The shape of `details` per code comes from the contract's x-error-details (generated as
+// ErrorDetailsByCode). A code this SDK does not know is mapped by its HTTP status.
 import type { ErrorDetailsByCode } from './generated/meta.js';
-import type { ModelRef, Representation, ValidationIssue } from './types.js';
+import type { ApiKeyScope, Operation, OperationItem, OperationStatus, ValidationIssue } from './types.js';
 
 export class BreadBowlError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -12,6 +13,9 @@ export class BreadBowlError extends Error {
 
 /** A tensor's data does not match its dtype, shape or encoding. */
 export class TensorDecodeError extends BreadBowlError {}
+
+/** Values cannot be encoded as a contract tensor (wrong length, non-finite, out of float16 range). */
+export class TensorEncodeError extends BreadBowlError {}
 
 /** The request never produced an HTTP response. */
 export class APIConnectionError extends BreadBowlError {}
@@ -47,15 +51,19 @@ export interface APIStatusErrorInit {
   body?: unknown;
 }
 
-/** A non-2xx response. `code` is the stable machine-readable error code. */
+/**
+ * A non-2xx response. `code` is the stable machine-readable error code; `errorMessage` is the
+ * server's human-readable message (not stable; do not parse it). `message` adds the status, the
+ * code and the request id, for logs.
+ */
 export class APIStatusError extends BreadBowlError {
   readonly status: number;
   readonly code: string | null;
-  /** The server's human-readable message (not stable; do not parse). */
   readonly errorMessage: string;
   readonly requestId: string | null;
   readonly details: Record<string, unknown>;
   readonly issues: ValidationIssue[];
+  /** Seconds to wait before retrying, from `Retry-After` (null when absent). */
   readonly retryAfter: number | null;
   readonly headers: Headers;
   readonly body: unknown;
@@ -76,7 +84,7 @@ export class APIStatusError extends BreadBowlError {
 
   /**
    * `details` typed by the contract for `code`, or null when this error has another code or
-   * no details. `err.detailsFor('index_not_ready')?.status`.
+   * no details: `err.detailsFor('quota_exceeded')?.limit`.
    */
   detailsFor<C extends keyof ErrorDetailsByCode>(code: C): ErrorDetailsByCode[C] | null {
     if (this.code !== code || Object.keys(this.details).length === 0) return null;
@@ -86,20 +94,30 @@ export class APIStatusError extends BreadBowlError {
 
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
-const strs = (v: unknown): string[] | null => (isStrings(v) ? v : null);
+const strs = (v: unknown): string[] | null => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : null);
+const path = (v: unknown): (string | number)[] | null =>
+  Array.isArray(v) && v.every((x) => typeof x === 'string' || typeof x === 'number') ? v : null;
 
+// ------------------------------------------------------------------ 400
 export class BadRequestError extends APIStatusError {}
+
+// ------------------------------------------------------------------ 401
 export class AuthenticationError extends APIStatusError {}
 export class ApiKeyExpiredError extends AuthenticationError {}
+
+// ------------------------------------------------------------------ 403
 export class PermissionDeniedError extends APIStatusError {}
-export class TenantSuspendedError extends PermissionDeniedError {}
+export class OrganizationSuspendedError extends PermissionDeniedError {}
 export class InsufficientScopeError extends PermissionDeniedError {
-  get requiredScope(): string | null {
-    return str(this.details.required_scope);
+  get requiredScope(): ApiKeyScope | null {
+    return str(this.details.required_scope) as ApiKeyScope | null;
   }
 }
+
+// ------------------------------------------------------------------ 404
 export class NotFoundError extends APIStatusError {}
+
+// ------------------------------------------------------------------ 409
 export class ConflictError extends APIStatusError {}
 export class IndexNameConflictError extends ConflictError {
   /** The existing index with that name. */
@@ -107,88 +125,102 @@ export class IndexNameConflictError extends ConflictError {
     return str(this.details.index_id);
   }
 }
-export class IndexNotReadyError extends ConflictError {
-  /** `creating` (retried automatically after `Retry-After`) or `error` (delete and recreate). */
-  get indexStatus(): 'creating' | 'error' | null {
-    const v = this.details.status;
-    return v === 'creating' || v === 'error' ? v : null;
-  }
-}
-export class ModelRevisionUnavailableError extends ConflictError {
-  /** The model revision the index is pinned to. */
-  get model(): ModelRef | null {
-    const v = this.details.model as Partial<ModelRef> | undefined;
-    return v && typeof v.id === 'string' && typeof v.revision === 'string' ? { id: v.id, revision: v.revision } : null;
-  }
-}
 /**
- * The pinned revision is served with another representation (e.g. another compute dtype). Not
- * retried: it resolves when the deployment serves the pinned representation again; otherwise
- * create a new index and re-ingest.
+ * The index's model or representation is not served by this deployment. Not retried: it
+ * resolves only if the model is served again.
  */
-export class RepresentationUnavailableError extends ConflictError {
-  /** The representation the index is pinned to. */
-  get representation(): Representation | null {
-    const v = this.details.representation;
-    return v && typeof v === 'object' ? (v as Representation) : null;
+export class ModelUnavailableError extends ConflictError {
+  get model(): string | null {
+    return str(this.details.model);
   }
-  /** What the deployment serves now (null while it cannot tell). */
-  get served(): Representation | null {
-    const v = this.details.served;
-    return v && typeof v === 'object' ? (v as Representation) : null;
+  get representationId(): string | null {
+    return str(this.details.representation_id);
+  }
+  /** `not_served` or `representation_changed`. */
+  get reason(): 'not_served' | 'representation_changed' | null {
+    const v = this.details.reason;
+    return v === 'not_served' || v === 'representation_changed' ? v : null;
   }
 }
+export class OperationFinishedError extends ConflictError {
+  /** The operation's final status (`details.status`). */
+  get operationStatus(): OperationStatus | null {
+    return str(this.details.status) as OperationStatus | null;
+  }
+}
+export class ApiKeyRevokedError extends ConflictError {}
+/** A request with the same `Idempotency-Key` is still running. Retried automatically. */
 export class IdempotencyRequestInProgressError extends ConflictError {}
+
+// ------------------------------------------------------------------ 410
+export class GoneError extends APIStatusError {}
+export class ModelRetiredError extends GoneError {
+  get model(): string | null {
+    return str(this.details.model);
+  }
+  /** The model to move to, if any. */
+  get replacement(): string | null {
+    return str(this.details.replacement);
+  }
+}
+
+// ------------------------------------------------------------------ 413, 415
 export class PayloadTooLargeError extends APIStatusError {}
 export class UnsupportedMediaTypeError extends APIStatusError {}
+
+// ------------------------------------------------------------------ 422
 export class UnprocessableEntityError extends APIStatusError {}
 /** `validation_error`: see `issues`. */
 export class RequestValidationError extends UnprocessableEntityError {}
 export class InvalidCursorError extends UnprocessableEntityError {}
 export class UnsupportedModelError extends UnprocessableEntityError {
-  /** Model ids and aliases this deployment serves. */
-  get served(): string[] | null {
-    return strs(this.details.served);
+  /** The requested id or alias. */
+  get model(): string | null {
+    return str(this.details.model);
+  }
+  /** Ids and aliases that are served. */
+  get available(): string[] | null {
+    return strs(this.details.available);
+  }
+}
+export class ModelDeprecatedError extends UnprocessableEntityError {
+  get model(): string | null {
+    return str(this.details.model);
+  }
+  get sunsetAt(): string | null {
+    return str(this.details.sunset_at);
+  }
+  get replacement(): string | null {
+    return str(this.details.replacement);
+  }
+}
+export class UnsupportedByModelError extends UnprocessableEntityError {
+  get model(): string | null {
+    return str(this.details.model);
+  }
+  /** The unsupported operation or option, such as `explain` or `vector_queries`. */
+  get feature(): string | null {
+    return str(this.details.feature);
   }
 }
 export class UnsupportedSearchProfileError extends UnprocessableEntityError {
-  /** Profile names the model offers. */
-  get searchProfiles(): string[] | null {
-    return strs(this.details.search_profiles);
+  get searchProfile(): string | null {
+    return str(this.details.search_profile);
+  }
+  get available(): string[] | null {
+    return strs(this.details.available);
   }
 }
 export class UnsupportedFilterError extends UnprocessableEntityError {
-  get field(): string | null {
-    return str(this.details.field);
+  /** Location of the offending condition in `filter`. */
+  get path(): (string | number)[] | null {
+    return path(this.details.path);
   }
-  get supportedOperations(): string[] | null {
-    return strs(this.details.supported_operations);
-  }
-  get declaredType(): string | null {
-    return str(this.details.declared_type);
+  get reason(): string | null {
+    return str(this.details.reason);
   }
 }
 export class AttentionLimitExceededError extends UnprocessableEntityError {
-  get requestedValues(): number | null {
-    return num(this.details.requested_values);
-  }
-  get limit(): number | null {
-    return num(this.details.limit);
-  }
-}
-export class DocumentLimitExceededError extends UnprocessableEntityError {
-  get limit(): number | null {
-    return num(this.details.limit);
-  }
-  get current(): number | null {
-    return num(this.details.current);
-  }
-  get newDocuments(): number | null {
-    return num(this.details.new_documents);
-  }
-}
-/** The documents of one upsert chunk into more than `limits.max_chunks_per_upsert` chunks. */
-export class ChunkLimitExceededError extends UnprocessableEntityError {
   get limit(): number | null {
     return num(this.details.limit);
   }
@@ -196,12 +228,29 @@ export class ChunkLimitExceededError extends UnprocessableEntityError {
     return num(this.details.requested);
   }
 }
-/**
- * After the upsert the index would hold more than `limits.max_chunks_per_index` chunks:
- * `current + requested - replaced > limit`. Splitting the request does not help; delete documents
- * or use another index. `upsertBatched` does not retry it.
- */
-export class IndexChunkLimitExceededError extends UnprocessableEntityError {
+/** The request's `representation_id` is not the index's (or model's). */
+export class RepresentationMismatchError extends UnprocessableEntityError {
+  get expected(): string | null {
+    return str(this.details.expected);
+  }
+  get received(): string | null {
+    return str(this.details.received);
+  }
+}
+/** Precomputed vectors have the wrong shape or routing slots that are not L2-normalized. */
+export class InvalidVectorsError extends UnprocessableEntityError {
+  get path(): (string | number)[] | null {
+    return path(this.details.path);
+  }
+  get reason(): string | null {
+    return str(this.details.reason);
+  }
+}
+export class QuotaExceededError extends UnprocessableEntityError {
+  /** `indexes`, `stored_chunks`, `index_chunks`, `chunks_per_document` or `api_keys`. */
+  get quota(): string | null {
+    return str(this.details.quota);
+  }
   get limit(): number | null {
     return num(this.details.limit);
   }
@@ -211,16 +260,41 @@ export class IndexChunkLimitExceededError extends UnprocessableEntityError {
   get requested(): number | null {
     return num(this.details.requested);
   }
-  get replaced(): number | null {
-    return num(this.details.replaced);
+}
+export class ScopeNotGrantableError extends UnprocessableEntityError {
+  /** Requested scopes the calling key does not hold. */
+  get scopes(): ApiKeyScope[] | null {
+    return strs(this.details.scopes) as ApiKeyScope[] | null;
   }
 }
+/** The same `Idempotency-Key` was sent with another body. */
 export class IdempotencyKeyReusedError extends UnprocessableEntityError {}
+
+// ------------------------------------------------------------------ 429
 export class RateLimitError extends APIStatusError {}
 export class RateLimitExceededError extends RateLimitError {}
 export class ConcurrencyLimitExceededError extends RateLimitError {}
-/** The monthly allowance is exhausted; `retryAfter` points at the next month. */
-export class UsageLimitExceededError extends RateLimitError {}
+/** Too many pending operation items in the organization. Retried after `Retry-After`. */
+export class QueueFullError extends RateLimitError {
+  get pendingItems(): number | null {
+    return num(this.details.pending_items);
+  }
+  get limit(): number | null {
+    return num(this.details.limit);
+  }
+}
+/** The period's allowance is exhausted; `retryAfter` points to the next period. Not retried. */
+export class UsageLimitExceededError extends RateLimitError {
+  /** The allowance, a decimal string. */
+  get limit(): string | null {
+    return str(this.details.limit);
+  }
+  get periodEnd(): string | null {
+    return str(this.details.period_end);
+  }
+}
+
+// ------------------------------------------------------------------ 5xx
 /** 500 and any other 5xx except 503. */
 export class InternalServerError extends APIStatusError {}
 export class ServiceUnavailableError extends APIStatusError {}
@@ -231,28 +305,33 @@ const BY_CODE: Record<string, StatusErrorClass> = {
   bad_request: BadRequestError,
   authentication_failed: AuthenticationError,
   api_key_expired: ApiKeyExpiredError,
-  tenant_suspended: TenantSuspendedError,
+  organization_suspended: OrganizationSuspendedError,
   insufficient_scope: InsufficientScopeError,
   not_found: NotFoundError,
   index_name_conflict: IndexNameConflictError,
-  index_not_ready: IndexNotReadyError,
-  model_revision_unavailable: ModelRevisionUnavailableError,
-  representation_unavailable: RepresentationUnavailableError,
+  model_unavailable: ModelUnavailableError,
+  operation_finished: OperationFinishedError,
+  api_key_revoked: ApiKeyRevokedError,
   idempotency_request_in_progress: IdempotencyRequestInProgressError,
+  model_retired: ModelRetiredError,
   payload_too_large: PayloadTooLargeError,
   unsupported_media_type: UnsupportedMediaTypeError,
   validation_error: RequestValidationError,
   invalid_cursor: InvalidCursorError,
   unsupported_model: UnsupportedModelError,
+  model_deprecated: ModelDeprecatedError,
+  unsupported_by_model: UnsupportedByModelError,
   unsupported_search_profile: UnsupportedSearchProfileError,
   unsupported_filter: UnsupportedFilterError,
   attention_limit_exceeded: AttentionLimitExceededError,
-  document_limit_exceeded: DocumentLimitExceededError,
-  chunk_limit_exceeded: ChunkLimitExceededError,
-  index_chunk_limit_exceeded: IndexChunkLimitExceededError,
+  representation_mismatch: RepresentationMismatchError,
+  invalid_vectors: InvalidVectorsError,
+  quota_exceeded: QuotaExceededError,
+  scope_not_grantable: ScopeNotGrantableError,
   idempotency_key_reused: IdempotencyKeyReusedError,
   rate_limit_exceeded: RateLimitExceededError,
   concurrency_limit_exceeded: ConcurrencyLimitExceededError,
+  queue_full: QueueFullError,
   usage_limit_exceeded: UsageLimitExceededError,
   internal_error: InternalServerError,
   service_unavailable: ServiceUnavailableError,
@@ -264,6 +343,7 @@ const BY_STATUS: Record<number, StatusErrorClass> = {
   403: PermissionDeniedError,
   404: NotFoundError,
   409: ConflictError,
+  410: GoneError,
   413: PayloadTooLargeError,
   415: UnsupportedMediaTypeError,
   422: UnprocessableEntityError,
@@ -278,12 +358,55 @@ function statusClass(status: number): StatusErrorClass {
 }
 
 /**
- * The error class for a status and code. A known code wins only when its status matches;
- * an unknown code is handled by its status, as the contract requires.
+ * The error class for a status and code. A known code wins only when its status matches; an
+ * unknown code is handled by its status, as the contract requires.
  */
 export function errorClassFor(status: number, code: string | null | undefined): StatusErrorClass {
   const base = statusClass(status);
   const specific = code ? BY_CODE[code] : undefined;
   if (specific && (specific === base || specific.prototype instanceof base)) return specific;
   return base;
+}
+
+// ------------------------------------------------------------------ operations
+
+/**
+ * A finished operation did not fully succeed: it `failed` as a whole (`operation.error`), was
+ * `cancelled`, or some of its items failed (`failedItems`). Thrown by `operations.throwIfFailed`.
+ */
+export class OperationFailedError extends BreadBowlError {
+  readonly operation: Operation;
+  /** The items with status `failed`, in request order. Empty when the operation itself failed. */
+  readonly failedItems: OperationItem[];
+
+  constructor(operation: Operation, failedItems: OperationItem[]) {
+    let what: string;
+    if (operation.status === 'failed') {
+      what = `failed: ${operation.error ? `${operation.error.code}: ${operation.error.message}` : 'no reason given'}`;
+    } else if (operation.status === 'cancelled') {
+      what = `was cancelled (${operation.counts.cancelled} of ${operation.counts.total} items cancelled)`;
+    } else {
+      const n = operation.counts.failed;
+      const first = failedItems[0];
+      const sample = first?.error ? `; first: ${first.doc_id}: ${first.error.code}: ${first.error.message}` : '';
+      what = `has ${n} failed item${n === 1 ? '' : 's'} of ${operation.counts.total}${sample}`;
+    }
+    super(`operation ${operation.id} ${what}`);
+    this.operation = operation;
+    this.failedItems = failedItems;
+  }
+}
+
+/** `operations.wait` gave up before the operation finished. The operation keeps running. */
+export class OperationWaitTimeoutError extends BreadBowlError {
+  /** The operation as last seen. */
+  readonly operation: Operation;
+  constructor(operation: Operation, timeoutMs: number) {
+    const done = operation.counts.total - operation.counts.pending;
+    super(
+      `operation ${operation.id} is still ${operation.status} after ${timeoutMs} ms ` +
+        `(${done} of ${operation.counts.total} items done); it keeps running on the server`,
+    );
+    this.operation = operation;
+  }
 }

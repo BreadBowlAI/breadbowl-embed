@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.2.0
+
+**Breaking: targets the v2 API** (`sdks/openapi/bb-embed.v2.yaml`); every path starts with
+`/v2`. 0.2.0 does not work with v1 deployments, and 0.1.x does not work with v2 ones. Upgrade
+the client and the server together.
+
+Added:
+
+- Resources for the whole v2 API: `models` (list, get), `encode`, `rerank`, `tokenize`,
+  `indexes` (create, list, get, update, delete; by id or name), `indexes.documents` (upsert, put,
+  get with `include`, list with `docIdPrefix`, update with merge, replace or remove, delete,
+  deleteMany by ids or filter), `search`, `operations` (list, get, listItems, cancel, wait),
+  `apiKeys` (list, create, get, update, revoke, rotate), `organization.get`, `usage.summary` and
+  `usage.daily`. `client.index(ref)` binds calls to one index.
+- Operations: `upsert`, `put` and `deleteMany` return an `Operation` and take `wait` (sent as
+  `Prefer: wait=N`, 0–60 s). `operations.wait` long-polls, honours `Retry-After`, and takes
+  `timeoutMs`, `signal` and `throwOnFailure`. `operations.failedItems`,
+  `operations.throwIfFailed`, `isFinished` and `isSuccessful`. `OperationFailedError` and
+  `OperationWaitTimeoutError`.
+- `client.ingest(index, documents, options)` for any number of documents from an array, an
+  iterable or an async iterable: batches within the model's document and byte limits,
+  `concurrency` operations in flight, deterministic SHA-256 idempotency keys per batch,
+  checkpoints (`onCheckpoint`, `resumeFrom`), progress events, failed items by input position,
+  abort, and patience with a full queue. `IngestError` carries the checkpoint to resume from.
+- `@breadbowl/embed/node`: `readJsonl`, `FileCheckpoint` and `ingestJsonl` (resumable JSONL
+  ingest with a checkpoint file).
+- Precomputed vectors: `queryVectors` for search and `precomputedChunk` for upserts.
+  `encodeTensor(values, { shape, axes, dtype, encoding })` now takes nested arrays, typed arrays
+  and decoded tensors, and defaults to float16 base64. `DecodedTensor.rows()` and `toTensor()`.
+- float16 uses the runtime's `Float16Array` when there is one; the portable codec is unchanged
+  and gives identical results.
+- Error classes for the v2 codes: `OrganizationSuspendedError`, `GoneError`,
+  `ModelRetiredError`, `ModelUnavailableError`, `OperationFinishedError`, `ApiKeyRevokedError`,
+  `ModelDeprecatedError`, `UnsupportedByModelError`, `RepresentationMismatchError`,
+  `InvalidVectorsError`, `QuotaExceededError`, `ScopeNotGrantableError` and `QueueFullError`,
+  with typed getters for their details.
+- `queue_full` (429) is retried, honouring `Retry-After`.
+- `canonicalJson` and `sha256Hex`.
+
+Changed:
+
+- `score` is now `rerank` (`RerankRequest`, `RerankResponse`); results are identified by
+  `index` and `id`.
+- `usage.get` is now `usage.summary`; counters are under `meters`.
+- `encode` takes `include` (was `return`).
+- Index calls take an id or a name; document handles are `client.index(ref).documents`.
+- `TenantSuspendedError` is now `OrganizationSuspendedError`.
+- `encodeTensor(values, shape, axes, options)` is now `encodeTensor(values, options)` and
+  defaults to float16.
+- `Retry-After` values that are neither seconds nor an HTTP date are ignored.
+
+Removed:
+
+- `documents.upsertBatched`, `IndexHandle.upsertBatched` and `BatchUpsertError`: use `ingest`.
+- `upsertTimeoutMs`: upserts return an operation at once.
+- The v1-only errors `IndexNotReadyError`, `ModelRevisionUnavailableError`,
+  `RepresentationUnavailableError`, `DocumentLimitExceededError`, `ChunkLimitExceededError` and
+  `IndexChunkLimitExceededError` (v2 reports limits as `QuotaExceededError`), and the
+  `index_not_ready` retry.
+
 ## 0.1.0
 
 First release, built against the bb-embed v1.3 public contract (`sdks/openapi/bb-embed.v1.yaml`,

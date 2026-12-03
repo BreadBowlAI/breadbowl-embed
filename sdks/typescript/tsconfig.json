@@ -17,5 +17,8 @@
     "verbatimModuleSyntax": true,
     "noEmit": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // The universal entry point is checked without Node types; src/node.ts (Node-only) is
+  // checked by tsconfig.test.json.
+  "exclude": ["src/node.ts"]
 }

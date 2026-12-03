@@ -11,57 +11,11 @@ import {
   sliceCodePoints,
   tokenAttribution,
   tokenSpans,
-  type Explanation,
   type Token,
   type UsageSummary,
 } from '../src/index.js';
-import { example, expanded } from './helpers.js';
-
-const SCORING = { tau_k: 0.02, tau_v: 0.1, routing_weight: 0.75, value_weight: 0.25 };
-const sum = (xs: number[]): number => xs.reduce((a, b) => a + b, 0);
-const softmax = (row: number[], tau: number): number[] => {
-  const e = row.map((v) => Math.exp(v / tau));
-  return e.map((x) => x / sum(e));
-};
-
-function makeExplanation(): Explanation {
-  const sim = [[0.9, 0.1, 0.2], [0.3, 0.8, 0.1]];
-  const va = sim.map((r) => softmax(r, SCORING.tau_v));
-  const rc = sim.map((r) => SCORING.tau_k * (Math.log(sum(r.map((v) => Math.exp(v / SCORING.tau_k)))) - Math.log(3)));
-  return {
-    slot_similarity: encodeTensor(sim.flat(), [2, 3], ['query_slot', 'document_slot']),
-    routing_contribution: encodeTensor(rc, [2], ['query_slot'], { encoding: 'float' }),
-    value_attention: encodeTensor(va.flat(), [2, 3], ['query_slot', 'document_slot']),
-    value_slot_cosine: encodeTensor([0.5, -0.2], [2], ['query_slot'], { encoding: 'float' }),
-  };
-}
-
-const tok = (spec: [string, Token['segment'], number | null, number | null][]): Token[] =>
-  spec.map(([text, segment, start, end], id) => ({ id, text, segment, start, end }));
-
-// Non-BMP and accented characters: code points differ from UTF-16 units.
-const QUERY_TEXT = 'héllo \u{1F44B} world';
-const QUERY_TOKENS = tok([
-  ['Query:', 'template', null, null],
-  ['h', 'input', 0, 1],
-  ['é', 'input', 1, 2],
-  ['llo', 'input', 2, 5],
-  [' 👋', 'input', 5, 7],
-  [' world', 'input', 7, 13],
-]);
-const Q_ATT = [
-  [[0.1, 0.4, 0.1, 0.1, 0.2, 0.1], [0, 0, 0, 0, 1, 0]],
-  [[0.1, 0.2, 0.1, 0.3, 0.2, 0.1], [0.2, 0, 0, 0, 0.8, 0]],
-].flat(2);
-const DOC_TOKENS = tok([
-  ['a1', 'input', 0, 1],
-  ['a2', 'input', 0, 1],
-  ['b', 'input', 1, 2],
-]);
-const D_ATT = [0.5, 0.25, 0.25, 0, 0, 1, 0.2, 0.2, 0.6];
-
-const query = { tokens: QUERY_TOKENS, attention: encodeTensor(Q_ATT, [2, 2, 6], ['head', 'slot', 'token']) };
-const document = { tokens: DOC_TOKENS, attention: encodeTensor(D_ATT, [1, 3, 3], ['head', 'slot', 'token'], { encoding: 'float' }) };
+import { QUERY_TEXT, QUERY_TOKENS, SCORING, document, explainedRerank, makeExplanation, query, sum } from './attribution-data.js';
+import { MockServer, example, makeClient } from './helpers.js';
 
 describe('tokenAttribution', () => {
   it.each(['score', 'value', 'routing'] as const)('is an exact decomposition (%s)', (coupling) => {
@@ -99,22 +53,25 @@ describe('tokenAttribution', () => {
     expect(() => tokenAttribution(makeExplanation(), { query: { ...query, tokens: QUERY_TOKENS.slice(0, 5) } })).toThrow(/6 tokens but 5/);
   });
 
-  it('works on the contract explained example', () => {
-    const res = expanded('score', 200, 'explained');
-    const r = res.results[0];
-    const att = tokenAttribution(r.explanation, {
+  it('works on an explained rerank result from the client', async () => {
+    const body = explainedRerank();
+    const server = new MockServer().add(body);
+    const res = await makeClient(server).rerank({ query: QUERY_TEXT, documents: ['ab'], explain: true, include_attention: true });
+    const r = res.results[0]!;
+    const att = tokenAttribution(r.explanation!, {
       query: res.query,
-      document: r.document,
+      document: r.encoding,
       scoring: res.scoring,
-      queryText: 'refund policy',
-      documentText: 'Refunds accepted.',
+      queryText: QUERY_TEXT,
+      documentText: 'ab',
     });
-    expect(att.querySpans().map((s) => s.text)).toEqual(['refund', ' policy']);
-    expect(att.documentSpans().map((s) => s.text)).toEqual(['Ref', 'unds', ' accepted', '.']);
-    const scores = explanationScores(r.explanation, res.scoring);
+    const scores = explanationScores(r.explanation!, res.scoring);
     expect(att.total).toBeCloseTo(scores.score, 6);
-    expect(scores.routingScore).toBeCloseTo(r.routing_score, 2);
-    expect(scores.valueScore).toBeCloseTo(r.value_score, 2);
+    expect(scores.score).toBeCloseTo(r.score, 5);
+    expect(scores.routingScore).toBeCloseTo(r.routing_score, 5);
+    expect(scores.valueScore).toBeCloseTo(r.value_score, 5);
+    expect(att.querySpans().map((s) => s.text)).toEqual(['h', 'é', 'llo', ' 👋', ' world']);
+    expect(att.documentSpans().map((s) => s.text)).toEqual(['a', 'b']);
   });
 });
 
@@ -177,7 +134,7 @@ describe('overlapping token offsets', () => {
       const raw = Array.from({ length: n }, (_, t) => ((j + 1) * (t + 1)) % 7 + 1);
       return raw.map((v) => v / sum(raw));
     });
-    const document = { tokens, attention: encodeTensor(rows.flat(), [1, 3, n], ['head', 'slot', 'token']) };
+    const document = { tokens, attention: encodeTensor([rows], { dtype: 'float32' }) };
     const att = tokenAttribution(makeExplanation(), { document, scoring: SCORING, documentText: text });
     expect(att.documentTokens).toHaveLength(n); // unmerged per token
     const spans = att.documentSpans();
@@ -196,8 +153,11 @@ describe('counters', () => {
     expect(() => parseCounter('-1')).toThrow(BreadBowlError);
     expect(() => parseCounter('01')).toThrow(BreadBowlError);
     const usage = example('getUsage') as UsageSummary;
-    const c = parseCounters(usage.usage);
-    expect(c.input_tokens).toBe(1834221n);
-    expect('documents' in c).toBe(false);
+    const c = parseCounters(usage.meters);
+    expect(c.input_tokens).toBe(1250000n);
+    expect(c.searches).toBe(5120n);
+    expect(parseCounter(usage.limits.monthly_input_tokens!)).toBe(50000000n);
+    // Plain numbers are not counters and are left out.
+    expect(parseCounters(usage.storage)).toEqual({});
   });
 });

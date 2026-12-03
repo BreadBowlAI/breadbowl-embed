@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { APIResponseError, Page } from '../src/index.js';
+import { APIResponseError, Page, type BreadBowl } from '../src/index.js';
 import { MockServer, example, makeClient } from './helpers.js';
+import { apiKey, completedOperation, documentSummary, operationItems, page as pageOf } from './samples.js';
 
 function page(names: string[], cursor: string | null): unknown {
-  const template = example('listIndexes').data[0];
-  return { data: names.map((n) => ({ ...template, id: `id-${n}`, name: n })), has_more: cursor !== null, next_cursor: cursor };
+  const template = example('getIndex');
+  return { data: names.map((n) => ({ ...template, id: `idx_${n}`, name: n })), has_more: cursor !== null, next_cursor: cursor };
 }
 
 function threePages(server: MockServer): void {
@@ -34,6 +35,7 @@ describe('pagination', () => {
     expect(first).toBeInstanceOf(Page);
     expect(first.requestId).toBe('r1');
     expect(first.data.map((i) => i.name)).toEqual(['a', 'b']);
+    expect(first.hasNextPage()).toBe(true);
     const second = await first.nextPage();
     const ids: (string | null)[] = [];
     for await (const p of second!.iterPages()) ids.push(p.requestId);
@@ -41,7 +43,7 @@ describe('pagination', () => {
   });
 
   it('starting cursor and last page', async () => {
-    const server = new MockServer().add(page(['z'], null));
+    const server = new MockServer().add(pageOf([example('getModel')]));
     const p = await makeClient(server).models.list({ cursor: 'abc' });
     expect(Object.fromEntries(server.last.url.searchParams)).toEqual({ cursor: 'abc' });
     expect(p.hasNextPage()).toBe(false);
@@ -72,5 +74,48 @@ describe('pagination', () => {
     await pending;
     await pending;
     expect(server.requests).toHaveLength(1);
+  });
+
+  it('breaking out of the loop stops fetching', async () => {
+    const server = new MockServer();
+    threePages(server);
+    for await (const index of makeClient(server).indexes.list()) {
+      if (index.name === 'b') break;
+    }
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('an abort signal applies to every page', async () => {
+    const controller = new AbortController();
+    const server = new MockServer();
+    threePages(server);
+    const seen: string[] = [];
+    const consume = async (): Promise<void> => {
+      for await (const index of makeClient(server).indexes.list({}, { signal: controller.signal })) {
+        seen.push(index.name);
+        if (index.name === 'b') controller.abort();
+      }
+    };
+    await expect(consume()).rejects.toThrow(/abort/);
+    expect(seen).toEqual(['a', 'b']);
+    expect(server.requests).toHaveLength(1);
+  });
+
+  // Every list operation auto-paginates, keeping its filters on every page.
+  const LISTS: [string, (c: BreadBowl) => AsyncIterable<unknown>, unknown, Record<string, string>][] = [
+    ['models', (c) => c.models.list({ limit: 1 }), example('getModel'), { limit: '1' }],
+    ['indexes', (c) => c.indexes.list({ name: 'kb' }), example('getIndex'), { name: 'kb' }],
+    ['documents', (c) => c.indexes.documents.list('kb', { docIdPrefix: 'a' }), documentSummary(), { doc_id_prefix: 'a' }],
+    ['bound documents', (c) => c.index('kb').documents.list({ docIdPrefix: 'a' }), documentSummary(), { doc_id_prefix: 'a' }],
+    ['operations', (c) => c.operations.list({ status: 'running' }), completedOperation(), { status: 'running' }],
+    ['operation items', (c) => c.operations.listItems('op_1', { status: 'failed' }), operationItems()[1], { status: 'failed' }],
+    ['api keys', (c) => c.apiKeys.list({ status: 'active' }), apiKey(), { status: 'active' }],
+  ];
+  it.each(LISTS)('%s auto-paginates', async (_name, list, item, filters) => {
+    const server = new MockServer().add(pageOf([item, item], 'n1')).add(pageOf([item], null));
+    const all: unknown[] = [];
+    for await (const x of list(makeClient(server))) all.push(x);
+    expect(all).toEqual([item, item, item]);
+    expect(server.requests.map((r) => Object.fromEntries(r.url.searchParams))).toEqual([filters, { ...filters, cursor: 'n1' }]);
   });
 });
