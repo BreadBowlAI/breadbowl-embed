@@ -1,12 +1,13 @@
 """The SDK agrees with the OpenAPI contract.
 
-* The fixtures and the generated module were produced from the current contract.
-* Every response example validates against its schema, parses into the SDK model and
-  serializes back unchanged; every model field is a schema property and vice versa, with the
-  same required/optional split.
-* Every request example in the contract is what the SDK sends for the equivalent call, and
-  SDK-built requests with every option set validate against the request schemas (which use
-  ``additionalProperties: false``).
+* The fixtures and the generated module come from the current contract.
+* Every response schema has a model whose fields are the schema's properties (same
+  required/optional split); every response example and a schema-valid sample of every success
+  response parses into it and serializes back unchanged.
+* Every operation sends the method, path, query, headers and body the contract describes; the
+  contract's request examples are exactly what the equivalent SDK call sends, and SDK requests
+  with every option set validate against the request schemas (``additionalProperties: false``)
+  and cover every property.
 """
 
 from __future__ import annotations
@@ -14,65 +15,83 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-from typing import Any, Dict, List, Optional, Tuple, Type
+import re
+from collections.abc import Callable
+from typing import Any
 
+import httpx
 import pytest
 
-yaml = pytest.importorskip("yaml")
-jsonschema = pytest.importorskip("jsonschema")
-referencing = pytest.importorskip("referencing")
+import breadbowl
+from breadbowl import _generated, _models
+from breadbowl._models import BaseModel
+from breadbowl._pagination import SyncPage
+from tests.conftest import (
+    BASE_URL,
+    FIXTURES,
+    INDEX_ID,
+    OPERATION_ID,
+    SIBLING_FIXTURE,
+    MockAPI,
+    request_example,
+)
+from tests.spec import (
+    REGISTRY,
+    SPEC,
+    SPEC_BYTES,
+    flatten,
+    jsonschema,
+    resolve,
+    response_body,
+    sample,
+    schema_validator,
+    validator,
+)
 
-from referencing.jsonschema import DRAFT202012  # noqa: E402
+np = pytest.importorskip("numpy")
 
-import breadbowl  # noqa: E402
-from breadbowl import _generated, _models  # noqa: E402
-from breadbowl._models import BaseModel  # noqa: E402
-from tests.conftest import FIXTURES, SIBLING_FIXTURE, SPEC_PATH, MockAPI  # noqa: E402
-
-if not SPEC_PATH.exists():  # pragma: no cover - e.g. running from an sdist
-    pytest.skip("contract not available outside the repository", allow_module_level=True)
-
-SPEC_BYTES = SPEC_PATH.read_bytes()
-SPEC: Dict[str, Any] = yaml.safe_load(SPEC_BYTES)
-SPEC_URI = "urn:bb-embed:v1"
-REGISTRY = referencing.Registry().with_resource(SPEC_URI, DRAFT202012.create_resource(SPEC))
-INDEX_ID = "0b8a3d0e-5c1f-4f7e-9a51-3e2d6c4b1a90"
-
-
-def validator(pointer: str) -> Any:
-    return jsonschema.Draft202012Validator({"$ref": f"{SPEC_URI}#{pointer}"}, registry=REGISTRY)
-
-
-def schema_validator(name: str) -> Any:
-    return validator(f"/components/schemas/{name}")
-
-
-def drop_nones(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {k: drop_nones(v) for k, v in value.items() if v is not None}
-    if isinstance(value, list):
-        return [drop_nones(v) for v in value]
-    return value
+REPRESENTATION_ID = "sha256:93153068f8158c80d43e99ec2861fc54cac5e47976e6cd85d79ab729a090db97"
+KEY_ID = "key_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6"
 
 
-def test_validation_is_not_vacuous() -> None:
-    encode = schema_validator("EncodeRequest")
-    assert encode.is_valid({"input": "x", "input_type": "query"})
-    assert not encode.is_valid({"input": "x", "input_type": "query", "return_components": True})
-    assert not encode.is_valid({"input": "x", "input_type": "passage"})
-    body = json.loads(
-        json.dumps(FIXTURES["operations"]["getUsage"]["responses"]["200"]["examples"]["default"])
+def _client(api: MockAPI) -> breadbowl.BreadBowl:
+    c = breadbowl.BreadBowl(
+        "k", base_url=BASE_URL, http_client=httpx.Client(transport=httpx.MockTransport(api.handler))
     )
-    body["usage"]["input_tokens"] = 1834221  # counters are strings
-    assert not schema_validator("UsageSummary").is_valid(body)
+    c._sleep = api.sleeps.append
+    return c
+
+
+def success_status(op_id: str) -> int:
+    return min(int(s) for s in FIXTURES["operations"][op_id]["responses"] if int(s) < 300)
+
+
+def validate_value(schema: dict[str, Any], value: Any) -> None:
+    if "$ref" in schema:
+        validator(schema["$ref"].lstrip("#")).validate(value)
+        return
+    jsonschema.Draft202012Validator(
+        schema, registry=REGISTRY, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+    ).validate(value)
 
 
 # ---------------------------------------------------------------------------- freshness
 
 
+def test_validation_is_not_vacuous() -> None:
+    encode = schema_validator("EncodeRequest")
+    assert encode.is_valid({"input": "x", "input_type": "query"})
+    assert not encode.is_valid({"input": "x", "input_type": "query", "return": ["routing"]})
+    assert not encode.is_valid({"input": "x", "input_type": "passage"})
+    body = response_body("getUsage")
+    assert schema_validator("UsageSummary").is_valid(body)
+    body["meters"]["input_tokens"] = 1834221  # counters are strings
+    assert not schema_validator("UsageSummary").is_valid(body)
+
+
 def test_fixtures_were_generated_from_this_contract() -> None:
     assert FIXTURES["spec"]["sha256"] == hashlib.sha256(SPEC_BYTES).hexdigest(), (
-        "fixtures are stale: run `node scripts/generate-fixtures.mjs` in sdks/typescript"
+        "fixtures are stale: regenerate them from the contract"
     )
 
 
@@ -81,16 +100,17 @@ def test_generated_module_is_from_this_contract() -> None:
         "src/breadbowl/_generated.py is stale: run `python scripts/generate_types.py`"
     )
     assert SPEC["info"]["version"] == breadbowl.SPEC_VERSION
+    assert SPEC["servers"][0]["url"] == breadbowl.DEFAULT_BASE_URL
 
 
 def test_both_sdks_share_identical_fixtures() -> None:
     if not SIBLING_FIXTURE.exists():
         pytest.skip("TypeScript package not present")
-    here = (SPEC_PATH.parents[2] / "sdks/python/tests/fixtures/contract.json").read_bytes()
+    here = (SIBLING_FIXTURE.parents[4] / "sdks/python/tests/fixtures/contract.json").read_bytes()
     assert SIBLING_FIXTURE.read_bytes() == here
 
 
-def test_operation_table_matches_fixture_generator() -> None:
+def test_operation_table_matches_the_fixtures() -> None:
     ops = FIXTURES["operations"]
     assert set(ops) == set(_generated.OPERATIONS)
     for op_id, op in _generated.OPERATIONS.items():
@@ -100,42 +120,42 @@ def test_operation_table_matches_fixture_generator() -> None:
             f["path"],
             f["idempotency_key"],
             f["authenticated"],
-        )
+        ), op_id
+        assert list(op.scopes) == f["scopes"], op_id
+        assert list(op.path_params) == f["path_params"], op_id
+        names = [q if isinstance(q, str) else q["name"] for q in f["query_params"]]
+        assert list(op.query_params) == names, op_id
+        assert {k: list(v) for k, v in op.error_codes.items()} == f["error_codes"], op_id
+
+
+def test_prefer_wait_is_offered_exactly_where_the_contract_has_it() -> None:
+    for op_id, op in _generated.OPERATIONS.items():
+        spec_op = SPEC["paths"][op.path][op.method.lower()]
+        names = {
+            resolve(p["$ref"].lstrip("#"))["name"] if "$ref" in p else p["name"]
+            for p in spec_op.get("parameters", [])
+        }
+        assert op.prefer == ("Prefer" in names), op_id
+    with_prefer = {k for k, v in _generated.OPERATIONS.items() if v.prefer}
+    assert with_prefer == {"upsertDocuments", "deleteDocuments", "putDocument", "getOperation"}
+
+
+def test_default_model_limits_are_the_contracts() -> None:
+    model = resolve("/components/examples/ModelExample")["value"]
+    assert model["limits"] == _generated.DEFAULT_MODEL_LIMITS
+    assert _generated.MAX_PAGE_SIZE == 100 and _generated.DEFAULT_PAGE_SIZE == 20
 
 
 # ---------------------------------------------------------------------------- errors
 
 
-def test_operation_error_codes_are_the_specs_x_error_codes() -> None:
+def test_error_codes_are_the_contracts() -> None:
+    assert {str(k): list(v) for k, v in _generated.ERROR_CODES.items()} == FIXTURES["error_codes"]
     for op_id, op in _generated.OPERATIONS.items():
         spec_op = SPEC["paths"][op.path][op.method.lower()]
-        expected = {str(k): tuple(v) for k, v in (spec_op.get("x-error-codes") or {}).items()}
-        assert op.error_codes == expected, op_id
-        assert {k: list(v) for k, v in op.error_codes.items()} == FIXTURES["operations"][op_id]["error_codes"]
         for status, codes in op.error_codes.items():
             assert status in spec_op["responses"], (op_id, status)
             assert set(codes) <= set(_generated.ERROR_CODES[int(status)])
-
-
-def _sample(schema: Dict[str, Any]) -> Any:
-    s = resolve(schema["$ref"].lstrip("#")) if "$ref" in schema else schema
-    if "oneOf" in s:
-        return _sample(s["oneOf"][0])
-    if "enum" in s:
-        return s["enum"][0]
-    if s.get("examples"):
-        return s["examples"][0]
-    if s.get("pattern", "").startswith("^sha256:"):
-        return "sha256:" + "0" * 64
-    if s.get("type") == "string":
-        return "x"
-    if s.get("type") in ("integer", "number"):
-        return 3
-    if s.get("type") == "array":
-        return [_sample(s["items"])]
-    if s.get("type") == "object":
-        return {k: _sample(v) for k, v in (s.get("properties") or {}).items()}
-    raise AssertionError(s)
 
 
 def test_x_error_details_have_typed_accessors() -> None:
@@ -150,32 +170,36 @@ def test_x_error_details_have_typed_accessors() -> None:
         props, required = flatten(resolve(f"/components/schemas/{schema_name}"))
         assert set(typed.__annotations__) == set(props), schema_name
         assert set(typed.__required_keys__) == required, schema_name
-        details = _sample({"$ref": f"#/components/schemas/{schema_name}"})
+        details = sample({"$ref": f"#/components/schemas/{schema_name}"}, use_examples=False)
         schema_validator(schema_name).validate(details)
         cls = error_class_for(status_of[code], code)
+        assert cls.__name__ != "APIStatusError", code
         err = cls("m", status_code=status_of[code], code=code, request_id=None, details=details)
         assert err.details_for(code) == details
         for field, value in details.items():
-            name = "index_status" if field == "status" else field
-            assert getattr(err, name) == value, (cls.__name__, name)
-    assert (
-        breadbowl.APIStatusError("m", status_code=422, code="validation_error", request_id=None).details_for(
-            "validation_error"
-        )
-        is None
-    )
+            assert getattr(err, field) == value, (cls.__name__, field)
+    plain = breadbowl.APIStatusError("m", status_code=422, code="validation_error", request_id=None)
+    assert plain.details_for("validation_error") is None
+
+
+def test_error_envelope_schema_matches_sdk_fields() -> None:
+    props, required = flatten(resolve("/components/schemas/Error"))
+    err = breadbowl.APIStatusError("m", status_code=400, code="bad_request", request_id="r")
+    for name in props:
+        assert hasattr(err, name), name
+    assert required == {"code", "message"}
 
 
 # ---------------------------------------------------------------------------- response models
 
 # (model class, JSON pointer of its schema). Inline objects are addressed by their path.
-MODEL_SCHEMAS: List[Tuple[Type[BaseModel], str]] = [
+MODEL_SCHEMAS: list[tuple[type[BaseModel], str]] = [
     (_models.HealthStatus, "/components/schemas/HealthStatus"),
     (_models.ModelRef, "/components/schemas/ModelRef"),
     (_models.Model, "/components/schemas/Model"),
+    (_models.ModelDeprecation, "/components/schemas/ModelDeprecation"),
     (_models.ModelIdentity, "/components/schemas/ModelIdentity"),
     (_models.HuggingFaceRef, "/components/schemas/ModelIdentity/properties/huggingface"),
-    (_models.TokenizerRef, "/components/schemas/ModelIdentity/properties/tokenizer"),
     (_models.Representation, "/components/schemas/Representation"),
     (_models.ModelDimensions, "/components/schemas/ModelDimensions"),
     (_models.TokenLimits, "/components/schemas/TokenLimits"),
@@ -183,54 +207,48 @@ MODEL_SCHEMAS: List[Tuple[Type[BaseModel], str]] = [
     (_models.ScoringParameters, "/components/schemas/ScoringParameters"),
     (_models.SearchProfile, "/components/schemas/SearchProfile"),
     (_models.ModelCapabilities, "/components/schemas/ModelCapabilities"),
-    (_models.ServiceLimits, "/components/schemas/ServiceLimits"),
+    (_models.ModelLimits, "/components/schemas/ModelLimits"),
     (_models.Usage, "/components/schemas/Usage"),
     (_models.Token, "/components/schemas/Token"),
     (_models.TextEncoding, "/components/schemas/TextEncoding"),
+    (_models.EncodedText, "/components/schemas/EncodedText"),
     (_models.Explanation, "/components/schemas/Explanation"),
     (_models.SlotVectors, "/components/schemas/SlotVectors"),
     (_models.EncodeResponse, "/components/schemas/EncodeResponse"),
-    (_models.ScoreResult, "/components/schemas/ScoreResult"),
-    (_models.ScoreResponse, "/components/schemas/ScoreResponse"),
+    (_models.RerankResult, "/components/schemas/RerankResult"),
+    (_models.RerankResultDocument, "/components/schemas/RerankResult/properties/document"),
+    (_models.RerankResponse, "/components/schemas/RerankResponse"),
+    (_models.TokenizedText, "/components/schemas/TokenizeResponse/properties/data/items"),
+    (_models.TokenizeResponse, "/components/schemas/TokenizeResponse"),
     (_models.ResolvedChunkingConfig, "/components/schemas/ResolvedChunkingConfig"),
+    (_models.IndexStats, "/components/schemas/IndexStats"),
     (_models.Index, "/components/schemas/Index"),
     (_models.DeleteIndexResponse, "/components/schemas/DeleteIndexResponse"),
-    (_models.DocumentError, "/components/schemas/DocumentError"),
-    (_models.DocumentOutcome, "/components/schemas/DocumentOutcome"),
-    (_models.UpsertDocumentsResponse, "/components/schemas/UpsertDocumentsResponse"),
     (_models.StoredChunk, "/components/schemas/StoredChunk"),
-    (_models.StoredDocument, "/components/schemas/StoredDocument"),
+    (_models.Document, "/components/schemas/Document"),
+    (_models.DocumentSummary, "/components/schemas/DocumentSummary"),
     (_models.DeleteDocumentResponse, "/components/schemas/DeleteDocumentResponse"),
+    (_models.ItemError, "/components/schemas/ItemError"),
+    (_models.OperationItem, "/components/schemas/OperationItem"),
+    (_models.OperationCounts, "/components/schemas/OperationCounts"),
+    (_models.OperationUsage, "/components/schemas/Operation/properties/usage"),
+    (_models.Operation, "/components/schemas/Operation"),
+    (_models.AsyncOperation, "/components/schemas/Operation"),
     (_models.SearchResult, "/components/schemas/SearchResult"),
     (_models.SearchResponse, "/components/schemas/SearchResponse"),
+    (_models.OrganizationLimits, "/components/schemas/OrganizationLimits"),
+    (_models.Organization, "/components/schemas/Organization"),
+    (_models.UsageMeters, "/components/schemas/UsageMeters"),
+    (_models.StorageTotals, "/components/schemas/StorageTotals"),
+    (_models.UsagePeriod, "/components/schemas/UsageSummary/properties/period"),
+    (_models.UsageRemaining, "/components/schemas/UsageSummary/properties/remaining"),
     (_models.UsageSummary, "/components/schemas/UsageSummary"),
-    (_models.UsageCounters, "/components/schemas/UsageSummary/properties/usage"),
-    (_models.TenantLimits, "/components/schemas/UsageSummary/properties/limits"),
-    (_models.RemainingAllowance, "/components/schemas/UsageSummary/properties/remaining"),
-    (_models.CallingApiKey, "/components/schemas/CallingApiKey"),
-    (_models.KeyRateLimit, "/components/schemas/CallingApiKey/properties/rate_limit"),
+    (_models.DailyUsageRow, "/components/schemas/DailyUsageRow"),
+    (_models.DailyUsage, "/components/schemas/DailyUsage"),
+    (_models.ApiKeyRateLimits, "/components/schemas/ApiKeyRateLimits"),
+    (_models.ApiKey, "/components/schemas/ApiKey"),
+    (_models.CreatedApiKey, "/components/schemas/CreatedApiKey"),
 ]
-
-
-def resolve(pointer: str) -> Dict[str, Any]:
-    node: Any = SPEC
-    for part in pointer.strip("/").split("/"):
-        node = node[part]
-    while "$ref" in node:
-        node = resolve(node["$ref"].lstrip("#"))
-    return dict(node)
-
-
-def flatten(schema: Dict[str, Any]) -> Tuple[Dict[str, Any], set]:
-    """Properties and required names, merging allOf parts."""
-    props: Dict[str, Any] = dict(schema.get("properties") or {})
-    required = set(schema.get("required") or [])
-    for part in schema.get("allOf") or []:
-        sub = resolve(part["$ref"].lstrip("#")) if "$ref" in part else part
-        p, r = flatten(sub)
-        props.update(p)
-        required |= r
-    return props, required
 
 
 def test_every_response_schema_has_a_model() -> None:
@@ -241,28 +259,28 @@ def test_every_response_schema_has_a_model() -> None:
         for status, r in op["responses"].items()
         if r["schema"] and int(status) < 300
     }
-    # Lists are SyncPage/AsyncPage; ReadinessStatus is checked separately (it merges NotReadyStatus).
-    assert response_schemas - covered == {"ModelList", "IndexList", "ReadinessStatus"}
+    lists = {"ModelList", "IndexList", "DocumentList", "OperationList", "OperationItemList", "ApiKeyList"}
+    # Lists are SyncPage/AsyncPage; ReadinessStatus is checked separately.
+    assert response_schemas - covered == lists | {"ReadinessStatus"}
 
 
 @pytest.mark.parametrize("cls, pointer", MODEL_SCHEMAS, ids=[c.__name__ for c, _ in MODEL_SCHEMAS])
-def test_model_fields_match_schema(cls: Type[BaseModel], pointer: str) -> None:
+def test_model_fields_match_schema(cls: type[BaseModel], pointer: str) -> None:
     props, required = flatten(resolve(pointer))
     fields = {f.name: f for f in dataclasses.fields(cls)}  # type: ignore[arg-type]
     assert set(fields) == set(props), f"{cls.__name__}: fields differ from {pointer}"
     for name, f in fields.items():
-        has_default = f.default is not dataclasses.MISSING
+        has_default = f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
         assert has_default == (name not in required), f"{cls.__name__}.{name}: required-ness differs"
 
 
-def test_readiness_model_covers_both_bodies() -> None:
+def test_readiness_model_covers_the_schema() -> None:
     names = {f.name for f in dataclasses.fields(_models.ReadinessStatus)}
     props, _ = flatten(resolve("/components/schemas/ReadinessStatus"))
-    not_ready, _ = flatten(resolve("/components/schemas/NotReadyStatus"))
-    assert names == set(props) | set(not_ready)
+    assert names == set(props)
 
 
-def response_examples() -> List[Tuple[str, str, str, Any]]:
+def response_examples() -> list[tuple[str, str, str, Any]]:
     out = []
     for op_id, op in FIXTURES["operations"].items():
         for status, r in op["responses"].items():
@@ -286,68 +304,406 @@ def test_expanded_examples_still_validate() -> None:
         validator(schema.lstrip("#")).validate(body)
 
 
-PARSERS: Dict[str, Type[BaseModel]] = {
-    "getHealth": _models.HealthStatus,
-    "getReadiness": _models.ReadinessStatus,
-    "getModel": _models.Model,
-    "encode": _models.EncodeResponse,
-    "score": _models.ScoreResponse,
-    "createIndex": _models.Index,
-    "getIndex": _models.Index,
-    "deleteIndex": _models.DeleteIndexResponse,
-    "upsertDocuments": _models.UpsertDocumentsResponse,
-    "getDocument": _models.StoredDocument,
-    "deleteDocument": _models.DeleteDocumentResponse,
-    "searchIndex": _models.SearchResponse,
-    "getUsage": _models.UsageSummary,
-}
-LIST_ITEMS = {"listModels": _models.Model, "listIndexes": _models.Index}
+def _keep_sent(out: Any, ref: Any) -> Any:
+    """``to_dict`` omits optional fields that are ``None``; compare on the keys that were sent."""
+    if isinstance(out, dict) and isinstance(ref, dict):
+        return {k: _keep_sent(v, ref[k]) for k, v in out.items() if k in ref}
+    if isinstance(out, list) and isinstance(ref, list):
+        return [_keep_sent(a, b) for a, b in zip(out, ref)]
+    return out
 
 
-@pytest.mark.parametrize("op_id, status, name, body", response_examples(), ids=lambda v: str(v)[:24])
-def test_response_examples_round_trip_through_models(op_id: str, status: str, name: str, body: Any) -> None:
-    if int(status) >= 400 and op_id != "getReadiness":
-        return  # error envelopes are covered by test_errors
-    if op_id in LIST_ITEMS:
-        items = [LIST_ITEMS[op_id].from_dict(x).to_dict() for x in body["data"]]
-        assert drop_nones(items) == drop_nones(body["data"])
-        return
-    parsed = PARSERS[op_id].from_dict(body)
-    assert drop_nones(parsed.to_dict()) == drop_nones(body)
-    assert parsed.raw == body
+def _drop_optional_nulls(body: Any, out: Any) -> Any:
+    if isinstance(body, dict) and isinstance(out, dict):
+        return {k: _drop_optional_nulls(v, out[k]) for k, v in body.items() if k in out}
+    if isinstance(body, list) and isinstance(out, list):
+        return [_drop_optional_nulls(a, b) for a, b in zip(body, out)]
+    return body
+
+
+def success_responses() -> list[tuple[str, int]]:
+    return [
+        (op_id, int(status))
+        for op_id, op in FIXTURES["operations"].items()
+        for status in op["responses"]
+        if int(status) < 300
+    ]
+
+
+@pytest.mark.parametrize("op_id, status", success_responses(), ids=str)
+def test_success_bodies_validate_and_round_trip(op_id: str, status: int) -> None:
+    """The contract's example, or a schema-valid sample, parses and serializes back unchanged."""
+    body = response_body(op_id, status)
+    schema = FIXTURES["operations"][op_id]["responses"][str(status)]["schema"]
+    validator(schema.lstrip("#")).validate(body)
+    item_cls = RESULT_TYPES[op_id][1]
+    objects = body["data"] if op_id in LISTS else [body]
+    assert objects
+    for obj in objects:
+        model = item_cls.from_dict(obj)
+        assert model.raw == obj
+        out = model.to_dict()
+        assert _keep_sent(out, obj) == _drop_optional_nulls(obj, out)
+        # Required fields are always serialized, even when null.
+        _, required = flatten(
+            resolve(schema.lstrip("#")) if op_id not in LISTS else {"$ref": _item_ref(op_id)}
+        )
+        assert required <= set(out), (op_id, required - set(out))
+
+
+def _item_ref(op_id: str) -> str:
+    list_schema = resolve(FIXTURES["operations"][op_id]["responses"]["200"]["schema"].lstrip("#"))
+    return list_schema["properties"]["data"]["items"]["$ref"]  # type: ignore[no-any-return]
+
+
+def test_readiness_503_body_parses(api: MockAPI, client: breadbowl.BreadBowl) -> None:
+    body = response_body("getReadiness")
+    body = {**body, "ok": False}
+    schema_validator("ReadinessStatus").validate(body)
+    api.add(body, 503)
+    status = client.health.ready()
+    assert status.ok is False and status.meta is not None and status.meta.status_code == 503
 
 
 # ---------------------------------------------------------------------------- requests
 
+LISTS = {"listModels", "listIndexes", "listDocuments", "listOperations", "listOperationItems", "listApiKeys"}
 
-def _client(api: MockAPI) -> breadbowl.BreadBowl:
-    import httpx
+# The SDK result type of each operation, and the model of its items for lists.
+RESULT_TYPES: dict[str, tuple[type, type[BaseModel]]] = {
+    "getHealth": (_models.HealthStatus, _models.HealthStatus),
+    "getReadiness": (_models.ReadinessStatus, _models.ReadinessStatus),
+    "listModels": (SyncPage, _models.Model),
+    "getModel": (_models.Model, _models.Model),
+    "encode": (_models.EncodeResponse, _models.EncodeResponse),
+    "rerank": (_models.RerankResponse, _models.RerankResponse),
+    "tokenize": (_models.TokenizeResponse, _models.TokenizeResponse),
+    "listIndexes": (SyncPage, _models.Index),
+    "createIndex": (_models.Index, _models.Index),
+    "getIndex": (_models.Index, _models.Index),
+    "updateIndex": (_models.Index, _models.Index),
+    "deleteIndex": (_models.DeleteIndexResponse, _models.DeleteIndexResponse),
+    "listDocuments": (SyncPage, _models.DocumentSummary),
+    "upsertDocuments": (_models.Operation, _models.Operation),
+    "deleteDocuments": (_models.Operation, _models.Operation),
+    "getDocument": (_models.Document, _models.Document),
+    "putDocument": (_models.Operation, _models.Operation),
+    "updateDocument": (_models.Document, _models.Document),
+    "deleteDocument": (_models.DeleteDocumentResponse, _models.DeleteDocumentResponse),
+    "searchIndex": (_models.SearchResponse, _models.SearchResponse),
+    "listOperations": (SyncPage, _models.Operation),
+    "getOperation": (_models.Operation, _models.Operation),
+    "listOperationItems": (SyncPage, _models.OperationItem),
+    "cancelOperation": (_models.Operation, _models.Operation),
+    "getOrganization": (_models.Organization, _models.Organization),
+    "getUsage": (_models.UsageSummary, _models.UsageSummary),
+    "getDailyUsage": (_models.DailyUsage, _models.DailyUsage),
+    "listApiKeys": (SyncPage, _models.ApiKey),
+    "createApiKey": (_models.CreatedApiKey, _models.CreatedApiKey),
+    "getApiKey": (_models.ApiKey, _models.ApiKey),
+    "updateApiKey": (_models.ApiKey, _models.ApiKey),
+    "revokeApiKey": (_models.ApiKey, _models.ApiKey),
+    "rotateApiKey": (_models.CreatedApiKey, _models.CreatedApiKey),
+}
 
-    return breadbowl.BreadBowl(
-        "k", base_url="https://api.test", http_client=httpx.Client(transport=httpx.MockTransport(api.handler))
-    )
+
+def _slots(n: int = 16, dim: int = 256) -> Any:
+    routing = np.zeros((n, dim), dtype=np.float32)
+    routing[:, 0] = 1.0
+    value = np.full((n, dim), 0.25, dtype=np.float32)
+    return routing, value
 
 
-def _sdk_call(client: breadbowl.BreadBowl, op_id: str, ex: Dict[str, Any]) -> None:
+SEARCH_FILTER = {
+    "and": [
+        {"field": "source", "op": "eq", "value": "docs"},
+        {"not": {"field": "draft", "op": "exists", "value": True}},
+        {
+            "or": [
+                {"field": "year", "op": "gte", "value": 2025},
+                {"field": "tag", "op": "in", "value": ["a", "b"]},
+            ]
+        },
+    ]
+}
+
+# Every call of every operation, with every option the SDK exposes. Several calls per operation
+# where options exclude each other.
+CALLS: dict[str, list[Callable[[breadbowl.BreadBowl], Any]]] = {
+    "getHealth": [lambda c: c.health.live()],
+    "getReadiness": [lambda c: c.health.ready()],
+    "listModels": [lambda c: c.models.list(limit=5)],
+    "getModel": [lambda c: c.models.get("breadbowl-embed")],
+    "encode": [
+        lambda c: c.encode(
+            ["a", "b"],
+            input_type="document",
+            model="breadbowl-embed",
+            instruction="Find it.",
+            include=["routing", "value", "attention", "tokens"],
+            encoding_format="float",
+            dtype="float32",
+            attention_heads="all",
+        ),
+    ],
+    "rerank": [
+        lambda c: c.rerank(
+            "q",
+            ["plain text", {"id": "d2", "text": "t", "metadata": {"year": 2026, "ok": True, "s": "x"}}],
+            model="breadbowl-embed",
+            instruction="Find it.",
+            top_n=1,
+            return_documents=True,
+            explain=True,
+            include_attention=True,
+            attention_heads="mean",
+            encoding_format="base64",
+            dtype="float16",
+        ),
+    ],
+    "tokenize": [
+        lambda c: c.tokenize(
+            ["a", "b"],
+            input_type="query",
+            model="breadbowl-embed",
+            instruction="Find it.",
+            include_tokens=True,
+        )
+    ],
+    "listIndexes": [lambda c: c.indexes.list(name="support-articles", limit=10)],
+    "createIndex": [
+        lambda c: c.indexes.create(
+            "support-articles",
+            description="Help-center articles",
+            labels={"team": "support"},
+            model="breadbowl-embed",
+            search_profile="default",
+            chunking={
+                "strategy": "token_window",
+                "max_tokens": 256,
+                "overlap_tokens": 32,
+                "minimum_chunk_tokens": 8,
+            },
+            metadata_schema={"source": "string", "year": "number", "public": "boolean"},
+            text_retention="store",
+            idempotency_key="create-1",
+        )
+    ],
+    "getIndex": [lambda c: c.indexes.get("support-articles")],
+    "updateIndex": [
+        lambda c: c.indexes.update("support-articles", name="kb", description="d", labels={"team": "kb"})
+    ],
+    "deleteIndex": [lambda c: c.indexes.delete("support-articles")],
+    "listDocuments": [lambda c: c.indexes.documents.list(INDEX_ID, doc_id_prefix="doc-", limit=50)],
+    "upsertDocuments": [
+        lambda c: c.indexes.documents.upsert(
+            INDEX_ID,
+            [{"doc_id": "doc-1", "text": "Keys rotate.", "metadata": {"source": "docs", "year": 2026}}],
+            force=True,
+            wait=10,
+        ),
+        lambda c: c.indexes.documents.upsert(
+            INDEX_ID,
+            [
+                {
+                    "doc_id": "doc-2",
+                    "text": "Rotation.",
+                    "chunks": [
+                        {
+                            "routing": _slots()[0],
+                            "value": _slots()[1],
+                            "char_start": 0,
+                            "char_end": 9,
+                            "token_count": 3,
+                        }
+                    ],
+                }
+            ],
+            representation_id=REPRESENTATION_ID,
+        ),
+    ],
+    "deleteDocuments": [
+        lambda c: c.indexes.documents.delete_many(INDEX_ID, doc_ids=["doc-1", "doc-2"], wait=5),
+        lambda c: c.indexes.documents.delete_many(
+            INDEX_ID, filter={"field": "source", "op": "eq", "value": "old"}
+        ),
+    ],
+    "getDocument": [
+        lambda c: c.indexes.documents.get(
+            INDEX_ID, "doc-1", include=["chunks", "text", "vectors"], encoding_format="float", dtype="float32"
+        )
+    ],
+    "putDocument": [
+        lambda c: c.indexes.documents.put(
+            INDEX_ID, "doc/1", text="Keys rotate.", metadata={"year": 2026}, force=True, wait=20
+        ),
+        lambda c: c.indexes.documents.put(
+            INDEX_ID,
+            "doc-2",
+            chunks=[{"routing": _slots()[0], "value": _slots()[1]}],
+            representation_id=REPRESENTATION_ID,
+        ),
+    ],
+    "updateDocument": [
+        lambda c: c.indexes.documents.update(INDEX_ID, "doc-1", metadata={"year": 2027}, remove=["draft"]),
+        lambda c: c.indexes.documents.update(INDEX_ID, "doc-1", metadata={"year": 2027}, mode="replace"),
+    ],
+    "deleteDocument": [lambda c: c.indexes.documents.delete(INDEX_ID, "doc-1")],
+    "searchIndex": [
+        lambda c: c.search(
+            INDEX_ID,
+            "how to rotate keys",
+            instruction="Find it.",
+            top_k=5,
+            candidate_k=100,
+            filter=SEARCH_FILTER,
+            group_by="document",
+            include=["metadata", "text", "explanation", "vectors", "attention"],
+            attention_heads="all",
+            encoding_format="float",
+            dtype="float32",
+        ),
+        lambda c: c.search(INDEX_ID, vectors=_slots(), representation_id=REPRESENTATION_ID, top_k=3),
+    ],
+    "listOperations": [lambda c: c.operations.list(index=INDEX_ID, status="running", limit=3)],
+    "getOperation": [lambda c: c.operations.get(OPERATION_ID, wait=30)],
+    "listOperationItems": [lambda c: c.operations.list_items(OPERATION_ID, status="failed", limit=100)],
+    "cancelOperation": [lambda c: c.operations.cancel(OPERATION_ID)],
+    "getOrganization": [lambda c: c.organization.get()],
+    "getUsage": [lambda c: c.usage.summary()],
+    "getDailyUsage": [lambda c: c.usage.daily("2026-12-01", "2026-12-31", group_by="model")],
+    "listApiKeys": [lambda c: c.api_keys.list(status="active", limit=10)],
+    "createApiKey": [
+        lambda c: c.api_keys.create(
+            "ci",
+            scopes=["encode", "indexes:read"],
+            expires_at="2027-01-01T00:00:00Z",
+            rate_limits={"requests_per_minute": 60, "max_concurrent_requests": 2},
+        )
+    ],
+    "getApiKey": [lambda c: c.api_keys.get(KEY_ID)],
+    "updateApiKey": [
+        lambda c: c.api_keys.update(
+            KEY_ID, name="ci-2", scopes=["encode"], rate_limits={"requests_per_minute": 30}
+        )
+    ],
+    "revokeApiKey": [lambda c: c.api_keys.revoke(KEY_ID)],
+    "rotateApiKey": [lambda c: c.api_keys.rotate(KEY_ID, grace_period_seconds=3600)],
+}
+
+
+def test_every_operation_has_a_call() -> None:
+    assert set(CALLS) == set(_generated.OPERATIONS) == set(RESULT_TYPES)
+
+
+def _path_pattern(template: str) -> re.Pattern[str]:
+    return re.compile("^" + re.sub(r"\\\{[a-z_]+\\\}", "[^/]+", re.escape(template)) + "$")
+
+
+def _query_schema(op_id: str, name: str) -> dict[str, Any]:
+    op = _generated.OPERATIONS[op_id]
+    for p in SPEC["paths"][op.path][op.method.lower()].get("parameters", []):
+        p = resolve(p["$ref"].lstrip("#")) if "$ref" in p else p
+        if p["in"] == "query" and p["name"] == name:
+            return p["schema"]  # type: ignore[no-any-return]
+    raise AssertionError((op_id, name))
+
+
+def _typed(schema: dict[str, Any], value: str) -> Any:
+    target = resolve(schema["$ref"].lstrip("#")) if "$ref" in schema else schema
+    if target.get("type") == "integer":
+        return int(value)
+    if target.get("type") == "boolean":
+        return {"true": True, "false": False}[value]
+    return value
+
+
+def _run_calls(op_id: str) -> tuple[MockAPI, list[Any]]:
+    api = MockAPI()
+    results = []
+    for call in CALLS[op_id]:
+        status = success_status(op_id)
+        api.add(response_body(op_id, status), status)
+        results.append(call(_client(api)))
+    return api, results
+
+
+@pytest.mark.parametrize("op_id", sorted(CALLS))
+def test_request_shape(op_id: str) -> None:
+    """Method, path, query, headers and body of every call match the contract."""
+    fixture = FIXTURES["operations"][op_id]
+    endpoint = _generated.OPERATIONS[op_id]
+    api, results = _run_calls(op_id)
+    for result in results:
+        assert isinstance(result, RESULT_TYPES[op_id][0]), (op_id, type(result))
+        if isinstance(result, SyncPage):
+            assert all(isinstance(x, RESULT_TYPES[op_id][1]) for x in result.data)
+    for req in api.requests:
+        assert req.method == fixture["method"]
+        assert _path_pattern(fixture["path"]).match(req.raw_path), (req.raw_path, fixture["path"])
+        allowed = {q if isinstance(q, str) else q["name"] for q in fixture["query_params"]}
+        assert set(req.params) <= allowed, (op_id, set(req.params) - allowed)
+        for name, value in req.params.items():
+            schema = _query_schema(op_id, name)
+            validate_value(schema, _typed(schema, value))
+        h = req.headers
+        assert ("authorization" in h) == fixture["authenticated"]
+        if fixture["authenticated"]:
+            assert h["authorization"] == "Bearer k"
+        assert ("idempotency-key" in h) == fixture["idempotency_key"], op_id
+        if "idempotency-key" in h:
+            validate_value(resolve("/components/parameters/IdempotencyKey")["schema"], h["idempotency-key"])
+        if "prefer" in h:
+            assert endpoint.prefer and re.fullmatch(r"wait=(\d|[1-5]\d|60)", h["prefer"]), h["prefer"]
+        assert h["accept"] == "application/json"
+        assert h["user-agent"].startswith("breadbowl-python/")
+        if fixture["request_schema"]:
+            assert h["content-type"] == "application/json"
+            validator(fixture["request_schema"].lstrip("#")).validate(req.body)
+        else:
+            assert req.body is None and "content-type" not in h
+
+
+@pytest.mark.parametrize(
+    "op_id", sorted(op for op, f in FIXTURES["operations"].items() if f["request_schema"]), ids=str
+)
+def test_sdk_requests_cover_every_request_property(op_id: str) -> None:
+    api, _ = _run_calls(op_id)
+    props, _ = flatten({"$ref": FIXTURES["operations"][op_id]["request_schema"]})
+    sent = set().union(*(set(r.body) for r in api.requests))
+    assert sent == set(props), (op_id, set(props) - sent)
+
+
+def test_query_parameters_are_all_exercised() -> None:
+    for op_id, fixture in FIXTURES["operations"].items():
+        api, _ = _run_calls(op_id)
+        sent = set().union(*(set(r.params) for r in api.requests))
+        names = {q if isinstance(q, str) else q["name"] for q in fixture["query_params"]}
+        assert sent == names - {"cursor"}, (op_id, names - sent)
+
+
+def test_prefer_header_is_sent_where_asked() -> None:
+    sent = {op_id for op_id in CALLS if any("prefer" in r.headers for r in _run_calls(op_id)[0].requests)}
+    assert sent == {k for k, v in _generated.OPERATIONS.items() if v.prefer}
+
+
+def _sdk_call_for_example(client: breadbowl.BreadBowl, op_id: str, ex: dict[str, Any]) -> None:
     ex = dict(ex)
     if op_id == "encode":
-        text = ex.pop("input")
-        if "return" in ex:
-            ex["return_"] = ex.pop("return")
-        client.encode(text, **ex)
-    elif op_id == "score":
-        client.score(ex.pop("query"), ex.pop("documents"), **ex)
+        client.encode(ex.pop("input"), **ex)
+    elif op_id == "rerank":
+        client.rerank(ex.pop("query"), ex.pop("documents"), **ex)
     elif op_id == "createIndex":
         client.indexes.create(ex.pop("name"), **ex)
     elif op_id == "upsertDocuments":
-        client.indexes.documents.upsert(INDEX_ID, ex["documents"])
+        client.indexes.documents.upsert(INDEX_ID, ex.pop("documents"), **ex)
     elif op_id == "searchIndex":
-        client.indexes.search(INDEX_ID, ex.pop("query"), **ex)
-    else:  # pragma: no cover
+        client.search(INDEX_ID, ex.pop("query"), **ex)
+    else:  # pragma: no cover - a new request example needs a mapping here
         raise AssertionError(op_id)
 
 
-def request_examples() -> List[Tuple[str, str, Any]]:
+def request_examples() -> list[tuple[str, str, Any]]:
     return [
         (op_id, name, ex)
         for op_id, op in FIXTURES["operations"].items()
@@ -356,135 +712,19 @@ def request_examples() -> List[Tuple[str, str, Any]]:
 
 
 @pytest.mark.parametrize("op_id, name, ex", request_examples(), ids=lambda v: str(v)[:24])
-def test_contract_request_examples_are_what_the_sdk_sends(op_id: str, name: str, ex: Dict[str, Any]) -> None:
+def test_contract_request_examples_are_what_the_sdk_sends(op_id: str, name: str, ex: dict[str, Any]) -> None:
     api = MockAPI()
-    status = "201" if op_id == "createIndex" else "200"
-    api.add(next(iter(FIXTURES["operations"][op_id]["responses"][status]["examples"].values())), int(status))
-    _sdk_call(_client(api), op_id, ex)
-    assert api.last.body == ex
+    status = success_status(op_id)
+    api.add(response_body(op_id, status), status)
+    _sdk_call_for_example(_client(api), op_id, ex)
+    assert api.last.body == request_example(op_id, name)
     validator(FIXTURES["operations"][op_id]["request_schema"].lstrip("#")).validate(api.last.body)
 
 
-def _all_options_calls(client: breadbowl.BreadBowl) -> None:
-    client.encode(
-        ["a", "b"],
-        input_type="document",
-        model="m",
-        instruction="Find it.",
-        return_=["routing", "value", "attention", "tokens"],
-        encoding_format="float",
-        dtype="float32",
-        attention_heads="all",
-    )
-    client.score(
-        "q",
-        [breadbowl.Document("a", "t", {"k": 1, "flag": True, "s": "x"}), {"doc_id": "b", "text": "u"}],
-        model="m",
-        instruction="Find it.",
-        explain=True,
-        return_attention=True,
-        attention_heads="mean",
-        encoding_format="base64",
-        dtype="float16",
-    )
-    client.indexes.create(
-        "n",
-        model="m",
-        search_profile="p",
-        text_retention="none",
-        chunking={
-            "strategy": "token_window",
-            "max_tokens": 128,
-            "overlap_tokens": 16,
-            "minimum_chunk_tokens": 8,
-        },
-        metadata_schema={"a": "string", "b": "number", "c": "boolean"},
-    )
-    client.indexes.documents.upsert(INDEX_ID, [breadbowl.Document("d", "t", {"year": 2026})])
-    client.indexes.search(
-        INDEX_ID,
-        "q",
-        top_k=3,
-        candidate_k=50,
-        filter={"year": 2026},
-        instruction="i",
-        explain=True,
-        return_attention=True,
-        return_vectors=True,
-        attention_heads="mean",
-        encoding_format="float",
-        dtype="float32",
-    )
-
-
-def test_sdk_requests_with_every_option_validate() -> None:
-    api = MockAPI()
-    for op_id, status in [
-        ("encode", 200),
-        ("score", 200),
-        ("createIndex", 201),
-        ("upsertDocuments", 200),
-        ("searchIndex", 200),
-    ]:
-        api.add(
-            next(iter(FIXTURES["operations"][op_id]["responses"][str(status)]["examples"].values())), status
-        )
-    _all_options_calls(_client(api))
-    by_path = {
-        "/v1/encode": "EncodeRequest",
-        "/v1/score": "ScoreRequest",
-        "/v1/indexes": "CreateIndexRequest",
-        f"/v1/indexes/{INDEX_ID}/documents": "UpsertDocumentsRequest",
-        f"/v1/indexes/{INDEX_ID}/search": "SearchRequest",
-    }
-    for req in api.requests:
-        schema_validator(by_path[req.path]).validate(req.body)
-    # Every optional property of every request schema was exercised at least once.
-    for path, name in by_path.items():
-        props, _ = flatten(resolve(f"/components/schemas/{name}"))
-        sent = set().union(*(set(r.body) for r in api.requests if r.path == path))
-        assert sent == set(props), (name, set(props) - sent)
-
-
-def test_query_parameters_validate() -> None:
-    api = MockAPI()
-    api.add(FIXTURES["operations"]["getDocument"]["responses"]["200"]["examples"]["default"])
-    api.add(FIXTURES["operations"]["listIndexes"]["responses"]["200"]["examples"]["default"])
-    client = _client(api)
-    client.indexes.documents.get(
-        INDEX_ID, "doc-1", return_vectors=False, encoding_format="float", dtype="float16"
-    )
-    client.indexes.list(name="prod", limit=100, cursor="abc")
-    params = {
-        p["name"]: p["schema"]
-        for path in ("/v1/indexes/{index_id}/documents/{doc_id}", "/v1/indexes")
-        for method in ("get",)
-        for p in [
-            resolve(x["$ref"].lstrip("#")) if "$ref" in x else x
-            for x in SPEC["paths"][path][method].get("parameters", [])
-        ]
-        if p["in"] == "query"
-    }
-    for req in api.requests:
-        for name, value in req.params.items():
-            schema = params[name]
-            typed: Optional[Any] = value
-            if (resolve(schema["$ref"].lstrip("#")) if "$ref" in schema else schema).get("type") == "boolean":
-                typed = {"true": True, "false": False}[value]
-            elif schema.get("type") == "integer":
-                typed = int(value)
-            jsonschema.Draft202012Validator(schema, registry=REGISTRY).validate(
-                typed
-            ) if "$ref" not in schema else validator(schema["$ref"].lstrip("#")).validate(typed)
-
-
-def test_error_envelope_schema_matches_sdk_fields() -> None:
-    props, required = flatten(resolve("/components/schemas/Error"))
-    err = breadbowl.APIStatusError("m", status_code=400, code="bad_request", request_id="r")
-    for name in props:
-        assert hasattr(err, name), name
-    assert required == {"code", "message"}
-    json.dumps(FIXTURES["errors"])  # fixtures are plain JSON
+def test_path_parameters_are_one_escaped_segment(api: MockAPI, client: breadbowl.BreadBowl) -> None:
+    api.add(response_body("getDocument"))
+    client.indexes.documents.get("my index", "a/b?c#d%e")
+    assert api.last.raw_path == "/v2/indexes/my%20index/documents/a%2Fb%3Fc%23d%25e"
 
 
 def test_types_module_exports_every_generated_detail_and_request_type() -> None:
@@ -492,11 +732,56 @@ def test_types_module_exports_every_generated_detail_and_request_type() -> None:
 
     for code, typed in _generated.ERROR_DETAILS.items():
         assert getattr(types, typed.__name__) is typed, code
-    for name in (
-        "EncodeRequest",
-        "ScoreRequest",
-        "CreateIndexRequest",
-        "SearchRequest",
-        "UpsertDocumentsRequest",
-    ):
-        assert getattr(types, name) is getattr(_generated, name)
+    for op in FIXTURES["operations"].values():
+        if op["request_schema"]:
+            name = op["request_schema"].rsplit("/", 1)[-1]
+            assert getattr(types, name) is getattr(_generated, name)
+
+
+def test_json_bodies_are_compact_utf8(api: MockAPI, client: breadbowl.BreadBowl) -> None:
+    api.add(response_body("encode"))
+    client.encode("héllo", input_type="query")
+    assert (
+        api.last.content
+        == json.dumps(
+            {"input": "héllo", "input_type": "query"}, ensure_ascii=False, separators=(",", ":")
+        ).encode()
+    )
+
+
+# ---------------------------------------------------------------------------- async parity
+
+
+def _comparable(req: Any) -> tuple[Any, ...]:
+    headers = {k: v for k, v in req.headers.items() if k not in ("idempotency-key", "content-length")}
+    return (req.method, req.raw_path, req.params, headers, req.body)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("op_id", sorted(CALLS))
+async def test_async_client_sends_the_same_requests(op_id: str) -> None:
+    import inspect
+
+    from breadbowl._pagination import AsyncPaginator
+
+    sync_api, _ = _run_calls(op_id)
+    api = MockAPI()
+    aclient = breadbowl.AsyncBreadBowl(
+        "k", base_url=BASE_URL, http_client=httpx.AsyncClient(transport=httpx.MockTransport(api.handler))
+    )
+    for call in CALLS[op_id]:
+        status = success_status(op_id)
+        api.add(response_body(op_id, status), status)
+        result = call(aclient)  # type: ignore[arg-type]
+        if isinstance(result, AsyncPaginator) or inspect.isawaitable(result):
+            result = await result
+        expected = RESULT_TYPES[op_id][0]
+        if expected is SyncPage:
+            from breadbowl._pagination import AsyncPage
+
+            assert isinstance(result, AsyncPage)
+        elif expected is _models.Operation:
+            assert isinstance(result, _models.AsyncOperation)
+        else:
+            assert isinstance(result, expected)
+    assert [_comparable(r) for r in api.requests] == [_comparable(r) for r in sync_api.requests]

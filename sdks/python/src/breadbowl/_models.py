@@ -14,15 +14,12 @@ from __future__ import annotations
 import dataclasses
 import math
 import sys
-from dataclasses import dataclass
+import types
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Dict,
-    List,
-    Mapping,
-    Optional,
-    Tuple,
-    Type,
     TypeVar,
     Union,
     get_args,
@@ -30,26 +27,39 @@ from typing import (
     get_type_hints,
 )
 
+from ._errors import OperationFailedError
 from ._tensor import Tensor
+from ._utils import compute_representation_id, parse_retry_after
+
+if TYPE_CHECKING:  # pragma: no cover
+    import numpy as np
+
+    from ._pagination import AsyncPaginator, SyncPage
 
 __all__ = [
     "ResponseMeta",
+    "RateLimitInfo",
     "BaseModel",
-    "ModelRef",
+    "MetadataValue",
+    "Metadata",
+    # health and models
     "HealthStatus",
+    "ReadinessModel",
     "ReadinessStatus",
+    "ModelRef",
+    "ModelDeprecation",
     "HuggingFaceRef",
-    "TokenizerRef",
     "ModelIdentity",
-    "Representation",
     "ModelDimensions",
+    "Representation",
     "TokenLimits",
     "TextFormats",
     "ScoringParameters",
     "SearchProfile",
     "ModelCapabilities",
-    "ServiceLimits",
+    "ModelLimits",
     "Model",
+    # inference
     "Usage",
     "Token",
     "TextEncoding",
@@ -57,54 +67,120 @@ __all__ = [
     "Explanation",
     "SlotVectors",
     "EncodeResponse",
-    "ScoreResult",
-    "ScoreResponse",
+    "RerankResultDocument",
+    "RerankResult",
+    "RerankResponse",
+    "TokenizedText",
+    "TokenizeResponse",
+    # indexes and documents
     "ResolvedChunkingConfig",
+    "IndexStats",
     "Index",
     "DeleteIndexResponse",
-    "DocumentError",
-    "DocumentOutcome",
-    "UpsertDocumentsResponse",
     "StoredChunk",
-    "StoredDocument",
+    "Document",
+    "DocumentSummary",
     "DeleteDocumentResponse",
+    # operations
+    "ItemError",
+    "OperationItem",
+    "OperationCounts",
+    "OperationUsage",
+    "OperationErrorInfo",
+    "BaseOperation",
+    "Operation",
+    "AsyncOperation",
+    # search
     "SearchResult",
     "SearchResponse",
-    "UsageCounters",
-    "TenantLimits",
-    "RemainingAllowance",
-    "KeyRateLimit",
-    "CallingApiKey",
+    # account
+    "OrganizationLimits",
+    "Organization",
+    "UsageMeters",
+    "StorageTotals",
+    "UsagePeriod",
+    "UsageRemaining",
     "UsageSummary",
-    "MetadataValue",
-    "Metadata",
+    "DailyUsageGroup",
+    "DailyUsageRow",
+    "DailyUsage",
+    "ApiKeyRateLimits",
+    "ApiKey",
+    "CreatedApiKey",
 ]
 
-MetadataValue = Union[str, float, bool]
-Metadata = Dict[str, MetadataValue]
+MetadataValue = str | float | bool
+Metadata = dict[str, MetadataValue]
 
 M = TypeVar("M", bound="BaseModel")
+
+FINISHED_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+@dataclass(frozen=True)
+class RateLimitInfo:
+    """The per-minute request window from ``ratelimit-*`` headers."""
+
+    limit: int
+    remaining: int
+    reset: int
+    """Seconds until the window resets."""
 
 
 @dataclass(frozen=True)
 class ResponseMeta:
     """HTTP facts about the response a model was parsed from."""
 
-    request_id: Optional[str]
+    request_id: str | None
     status_code: int
     headers: Mapping[str, str]
-    idempotency_key: Optional[str] = None
+    idempotency_key: str | None = None
 
     @property
     def idempotent_replayed(self) -> bool:
         """``True`` when the server replayed a stored response for this ``Idempotency-Key``."""
         return str(self.headers.get("idempotent-replayed", "")).lower() == "true"
 
+    @property
+    def retry_after(self) -> float | None:
+        """``Retry-After`` in seconds (on a 202 operation: when to poll again)."""
+        return parse_retry_after(self.headers.get("retry-after"))
 
-_HINTS: Dict[type, Dict[str, Any]] = {}
+    @property
+    def location(self) -> str | None:
+        return self.headers.get("location")
+
+    @property
+    def preference_applied(self) -> str | None:
+        """``wait=N`` when the server honoured ``Prefer: wait=N``."""
+        return self.headers.get("preference-applied")
+
+    @property
+    def deprecation(self) -> str | None:
+        """``Deprecation`` header (RFC 9745) of a response about a deprecated model."""
+        return self.headers.get("deprecation")
+
+    @property
+    def sunset(self) -> str | None:
+        """``Sunset`` header (RFC 8594): when a deprecated model retires."""
+        return self.headers.get("sunset")
+
+    @property
+    def ratelimit(self) -> RateLimitInfo | None:
+        try:
+            return RateLimitInfo(
+                int(self.headers["ratelimit-limit"]),
+                int(self.headers["ratelimit-remaining"]),
+                int(self.headers["ratelimit-reset"]),
+            )
+        except (KeyError, ValueError):
+            return None
 
 
-def _hints(cls: type) -> Dict[str, Any]:
+_HINTS: dict[type, dict[str, Any]] = {}
+
+
+def _hints(cls: type) -> dict[str, Any]:
     hints = _HINTS.get(cls)
     if hints is None:
         module = sys.modules[cls.__module__]
@@ -117,15 +193,15 @@ def _convert(tp: Any, value: Any) -> Any:
     if value is None:
         return None
     origin = get_origin(tp)
-    if origin is Union:
+    if origin is Union or origin is types.UnionType:
         members = [a for a in get_args(tp) if a is not type(None)]
         if len(members) == 1:
             return _convert(members[0], value)
         return value  # scalar unions (metadata values) pass through
-    if origin in (list, List):
+    if origin is list:
         (item,) = get_args(tp) or (Any,)
         return [_convert(item, v) for v in value] if isinstance(value, list) else value
-    if origin in (dict, Dict):
+    if origin is dict:
         args = get_args(tp)
         item = args[1] if len(args) == 2 else Any
         return {k: _convert(item, v) for k, v in value.items()} if isinstance(value, dict) else value
@@ -152,14 +228,16 @@ def _unconvert(value: Any) -> Any:
 class BaseModel:
     """Shared parsing, serialization and response metadata for every response model."""
 
-    _raw: Dict[str, Any]
-    _meta: Optional[ResponseMeta]
+    _raw: dict[str, Any]
+    _meta: ResponseMeta | None
 
     @classmethod
-    def from_dict(cls: Type[M], data: Mapping[str, Any]) -> M:
+    def from_dict(cls: type[M], data: Mapping[str, Any]) -> M:
         hints = _hints(cls)
-        kwargs: Dict[str, Any] = {}
+        kwargs: dict[str, Any] = {}
         for f in dataclasses.fields(cls):  # type: ignore[arg-type]
+            if not f.init:
+                continue
             if f.name in data:
                 kwargs[f.name] = _convert(hints[f.name], data[f.name])
             elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
@@ -169,9 +247,9 @@ class BaseModel:
         object.__setattr__(obj, "_meta", None)
         return obj
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """The wire JSON for this object (optional fields that are ``None`` are omitted)."""
-        out: Dict[str, Any] = {}
+        out: dict[str, Any] = {}
         for f in dataclasses.fields(self):  # type: ignore[arg-type]
             value = getattr(self, f.name)
             optional = f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
@@ -181,17 +259,17 @@ class BaseModel:
         return out
 
     @property
-    def raw(self) -> Dict[str, Any]:
+    def raw(self) -> dict[str, Any]:
         """The JSON object exactly as received, including fields this SDK version does not know."""
         return getattr(self, "_raw", None) or self.to_dict()
 
     @property
-    def meta(self) -> Optional[ResponseMeta]:
+    def meta(self) -> ResponseMeta | None:
         """Request id, status and headers of the HTTP response (top-level objects only)."""
         return getattr(self, "_meta", None)
 
     @property
-    def request_id(self) -> Optional[str]:
+    def request_id(self) -> str | None:
         """The ``x-request-id`` of the response this object came from. Quote it in bug reports."""
         meta = self.meta
         return meta.request_id if meta else None
@@ -200,14 +278,21 @@ class BaseModel:
         object.__setattr__(self, "_meta", meta)
         return self
 
+    def _bind(self: M, client: Any) -> M:
+        object.__setattr__(self, "_client", client)
+        return self
+
+    @property
+    def _bound_client(self) -> Any:
+        client = getattr(self, "_client", None)
+        if client is None:
+            raise RuntimeError(
+                f"this {type(self).__name__} is not bound to a client; get it from a client call"
+            )
+        return client
+
 
 # ---------------------------------------------------------------------------- health & models
-
-
-@dataclass
-class ModelRef(BaseModel):
-    id: str
-    revision: str
 
 
 @dataclass
@@ -216,11 +301,35 @@ class HealthStatus(BaseModel):
 
 
 @dataclass
+class ReadinessModel(BaseModel):
+    id: str
+    ready: bool
+    revision: str | None = None
+
+
+@dataclass
 class ReadinessStatus(BaseModel):
-    """``/readyz``: ``ok`` and the served model when ready; ``ok=False`` (and no model) on 503."""
+    """``/readyz``: ``ok`` and every configured model's readiness (``ok=False`` on 503)."""
 
     ok: bool
-    model: Optional[ModelRef] = None
+    models: list[ReadinessModel]
+
+
+@dataclass
+class ModelRef(BaseModel):
+    """The model and representation that produced a response."""
+
+    id: str
+    revision: str
+    representation_id: str
+
+
+@dataclass
+class ModelDeprecation(BaseModel):
+    deprecated_at: str
+    sunset_at: str | None
+    replacement: str | None
+    message: str | None
 
 
 @dataclass
@@ -231,31 +340,11 @@ class HuggingFaceRef(BaseModel):
 
 
 @dataclass
-class TokenizerRef(BaseModel):
-    repo: str
-    revision: str
-
-
-@dataclass
 class ModelIdentity(BaseModel):
     architecture: str
     weights_sha256: str
     huggingface: HuggingFaceRef
-    tokenizer: TokenizerRef
     license: str
-
-
-@dataclass
-class Representation(BaseModel):
-    """Everything that must match for stored vectors to be comparable. ``compute_dtype`` is
-    ``bfloat16`` on the hosted service and ``unknown`` for indexes created by the pilot."""
-
-    id: str
-    compute_dtype: str
-    slot_schema_version: int
-    stored_dtype: str
-    routing_normalization: str
-    value_normalization: str
 
 
 @dataclass
@@ -264,6 +353,29 @@ class ModelDimensions(BaseModel):
     routing_dim: int
     value_dim: int
     attention_heads: int
+
+
+@dataclass
+class Representation(BaseModel):
+    """Everything stored vectors depend on. Vectors are comparable only when ``id``\\s match.
+
+    ``model_representation_id`` is the open-source library's ``BreadBowl.representation_id``;
+    library ``Embeddings`` made from this service's vectors carry it."""
+
+    id: str
+    model_representation_id: str
+    compute_dtype: str
+    stored_dtype: str
+    slot_schema_version: int
+    routing_normalization: str
+    value_normalization: str
+    dimensions: ModelDimensions
+
+    def compute_id(self) -> str:
+        """Recompute ``id`` from the other fields (it should equal ``id``)."""
+        fields = self.to_dict()
+        fields.pop("id")
+        return compute_representation_id(fields)
 
 
 @dataclass
@@ -291,75 +403,84 @@ class ScoringParameters(BaseModel):
 
 @dataclass
 class SearchProfile(BaseModel):
-    """A named search pipeline an index pins for life. ``slot_hits``/``shortlist`` are
-    ``None`` for the legacy ``pilot_maxsim`` profile."""
+    """A named search pipeline an index pins for life (see the contract's ``SearchProfile``)."""
 
     name: str
     description: str
     candidate_generation: str
-    slot_hits: Optional[int]
-    shortlist: Optional[int]
+    slot_hits: int
+    shortlist: int
     default_candidate_k: int
     max_candidate_k: int
+    exhaustive_up_to_chunks: int | None
     scoring: ScoringParameters
     tie_policy: str
-    filter_operations: List[str]
 
 
 @dataclass
 class ModelCapabilities(BaseModel):
-    input_types: List[str]
-    encode_returns: List[str]
-    encoding_formats: List[str]
-    dtypes: List[str]
-    attention_heads: List[str]
+    operations: list[str]
+    input_types: list[str]
+    encode_includes: list[str]
+    encoding_formats: list[str]
+    dtypes: list[str]
+    attention_heads: list[str]
     explain: bool
-    return_vectors: bool
+    vector_queries: bool
+    vector_upserts: bool
+    filter_operators: list[str]
+    group_by: list[str]
     offset_unit: str
 
 
 @dataclass
-class ServiceLimits(BaseModel):
+class ModelLimits(BaseModel):
     max_request_bytes: int
+    max_batch_request_bytes: int
     max_inputs_per_encode: int
-    max_documents_per_score: int
-    max_documents_per_upsert: int
+    max_inputs_per_tokenize: int
+    max_documents_per_rerank: int
+    max_documents_per_batch: int
     max_query_bytes: int
+    max_inline_document_bytes: int
     max_document_bytes: int
+    max_chunks_per_document: int
     max_instruction_bytes: int
     max_doc_id_length: int
     max_metadata_keys: int
     max_metadata_bytes: int
+    max_filter_conditions: int
     max_top_k: int
     max_candidate_k: int
     max_attention_values_per_request: int
-    max_chunks_per_upsert: int
-    max_chunks_per_index: Optional[int]
-    """Chunks one index may hold, counted after replacements; ``None``: no limit."""
+    max_chunks_per_index: int | None
+    """Chunks one index may hold; ``None``: no limit."""
     max_page_size: int
+    max_wait_seconds: int
 
 
 @dataclass
 class Model(BaseModel):
     id: str
     name: str
+    kind: str
     revision: str
-    aliases: List[str]
-    status: str
+    aliases: list[str]
+    lifecycle: str
+    deprecation: ModelDeprecation | None
     default: bool
+    ready: bool
     identity: ModelIdentity
     representation: Representation
-    dimensions: ModelDimensions
     token_limits: TokenLimits
     text_formats: TextFormats
     scoring_defaults: ScoringParameters
     default_search_profile: str
-    search_profiles: List[SearchProfile]
+    search_profiles: list[SearchProfile]
     capabilities: ModelCapabilities
-    limits: ServiceLimits
-    created_at: str
+    limits: ModelLimits
 
-    def search_profile(self, name: Optional[str] = None) -> SearchProfile:
+    def search_profile(self, name: str | None = None) -> SearchProfile:
         """The named profile (default: ``default_search_profile``)."""
         wanted = name or self.default_search_profile
         for profile in self.search_profiles:
@@ -373,11 +494,12 @@ class Model(BaseModel):
 
 @dataclass
 class Usage(BaseModel):
+    """What a request consumed; ``input_tokens`` is billed."""
+
     input_tokens: int
-    document_count: int
-    chunk_count: int
-    candidate_count: int
     latency_ms: int
+    documents: int | None = None
+    candidates: int | None = None
 
 
 @dataclass
@@ -385,11 +507,11 @@ class Token(BaseModel):
     id: int
     text: str
     segment: str
-    start: Optional[int]
-    end: Optional[int]
+    start: int | None
+    end: int | None
 
     @property
-    def span(self) -> Optional[Tuple[int, int]]:
+    def span(self) -> tuple[int, int] | None:
         """``(start, end)`` in code points of the caller's text, or ``None`` for template/special."""
         if self.start is None or self.end is None:
             return None
@@ -402,8 +524,8 @@ class TextEncoding(BaseModel):
 
     token_count: int
     truncated: bool
-    tokens: Optional[List[Token]] = None
-    attention: Optional[Tensor] = None
+    tokens: list[Token] | None = None
+    attention: Tensor | None = None
 
 
 @dataclass
@@ -413,13 +535,13 @@ class EncodedText(BaseModel):
     index: int
     token_count: int
     truncated: bool
-    tokens: Optional[List[Token]] = None
-    attention: Optional[Tensor] = None
-    routing: Optional[Tensor] = None
-    value: Optional[Tensor] = None
+    tokens: list[Token] | None = None
+    attention: Tensor | None = None
+    routing: Tensor | None = None
+    value: Tensor | None = None
 
 
-def _mean(values: List[float]) -> float:
+def _mean(values: list[float]) -> float:
     return math.fsum(values) / len(values) if values else float("nan")
 
 
@@ -450,65 +572,115 @@ class SlotVectors(BaseModel):
     value: Tensor
 
 
-# ---------------------------------------------------------------------------- encode & score
+# ---------------------------------------------------------------------------- inference
 
 
 @dataclass
 class EncodeResponse(BaseModel):
     model: ModelRef
     input_type: str
-    data: List[EncodedText]
+    data: list[EncodedText]
     usage: Usage
-    instruction: Optional[str] = None
+    instruction: str | None = None
+
+    def to_numpy(self, dtype: str = "float32") -> tuple[np.ndarray, np.ndarray]:
+        """``(routing, value)`` stacked as ``[texts, slots, dim]`` numpy arrays."""
+        from ._bridge import stack_slots
+
+        return stack_slots(self, dtype)
+
+    def to_embeddings(self, *, model_representation_id: str | None = None) -> Any:
+        """These vectors as ``breadbowl_embed.Embeddings`` (``pip install "breadbowl[embed]"``).
+
+        ``representation_id`` of the result is the model's
+        ``representation.model_representation_id``, which is fetched once per client and model
+        with ``models.get`` unless you pass it. With ``AsyncBreadBowl`` use
+        ``await response.ato_embeddings()`` (or fetch the model first)."""
+        from ._bridge import encode_response_to_embeddings, model_representation_id_for
+
+        mrid = model_representation_id or model_representation_id_for(self)
+        return encode_response_to_embeddings(self, mrid)
+
+    async def ato_embeddings(self, *, model_representation_id: str | None = None) -> Any:
+        """:meth:`to_embeddings` for responses of ``AsyncBreadBowl`` (fetches the model
+        representation without blocking the event loop)."""
+        from ._bridge import amodel_representation_id_for, encode_response_to_embeddings
+
+        mrid = model_representation_id or await amodel_representation_id_for(self)
+        return encode_response_to_embeddings(self, mrid)
 
 
 @dataclass
-class ScoreResult(BaseModel):
+class RerankResultDocument(BaseModel):
+    text: str
+    metadata: Metadata | None = None
+
+
+@dataclass
+class RerankResult(BaseModel):
     index: int
-    doc_id: str
+    """Position of the document in the request."""
+    id: str | None
     score: float
     routing_score: float
     value_score: float
-    metadata: Metadata
-    document: TextEncoding
-    explanation: Optional[Explanation] = None
+    encoding: TextEncoding
+    document: RerankResultDocument | None = None
+    explanation: Explanation | None = None
 
 
 @dataclass
-class ScoreResponse(BaseModel):
+class RerankResponse(BaseModel):
     model: ModelRef
     scoring: ScoringParameters
     query: TextEncoding
-    results: List[ScoreResult]
+    results: list[RerankResult]
     usage: Usage
 
     def attribution(
         self,
-        result: Union[int, ScoreResult],
+        result: int | RerankResult,
         *,
-        query_text: Optional[str] = None,
-        document_text: Optional[str] = None,
+        query_text: str | None = None,
+        document_text: str | None = None,
         coupling: str = "score",
     ) -> Any:
         """Per-token attribution of one result's score; see :func:`breadbowl.token_attribution`.
 
         ``result`` is a result object or its position in ``results``. Requires a request made
-        with ``explain=True`` and ``return_attention=True``.
+        with ``explain=True`` and ``include_attention=True``.
         """
         from ._helpers import token_attribution
 
         res = self.results[result] if isinstance(result, int) else result
         if res.explanation is None:
-            raise ValueError("result has no explanation; call score(..., explain=True)")
+            raise ValueError("result has no explanation; call rerank(..., explain=True)")
         return token_attribution(
             res.explanation,
             query=self.query,
-            document=res.document,
+            document=res.encoding,
             scoring=self.scoring,
             query_text=query_text,
             document_text=document_text,
             coupling=coupling,
         )
+
+
+@dataclass
+class TokenizedText(BaseModel):
+    index: int
+    token_count: int
+    """Tokens the model would encode, after truncation."""
+    truncated: bool
+    untruncated_token_count: int
+    """Tokens before truncation, useful to plan chunking."""
+    tokens: list[Token] | None = None
+
+
+@dataclass
+class TokenizeResponse(BaseModel):
+    model: ModelRef
+    data: list[TokenizedText]
 
 
 # ---------------------------------------------------------------------------- indexes & documents
@@ -523,106 +695,278 @@ class ResolvedChunkingConfig(BaseModel):
 
 
 @dataclass
+class IndexStats(BaseModel):
+    document_count: int
+    chunk_count: int
+    vector_bytes: int
+    text_bytes: int
+    pending_items: int
+
+
+@dataclass
 class Index(BaseModel):
     id: str
     name: str
+    description: str
+    labels: dict[str, str]
     model: ModelRef
+    model_status: str
     representation: Representation
     search_profile: SearchProfile
-    text_retention: str
     chunking: ResolvedChunkingConfig
-    metadata_schema: Dict[str, str]
-    status: str
-    document_count: int
-    chunk_count: int
+    metadata_schema: dict[str, str]
+    text_retention: str
+    stats: IndexStats
     created_at: str
+    updated_at: str
 
 
 @dataclass
 class DeleteIndexResponse(BaseModel):
-    index_id: str
+    id: str
+    name: str
     deleted: bool
-    documents_deleted: int
-
-
-@dataclass
-class DocumentError(BaseModel):
-    code: str
-    message: str
-    retryable: bool
-
-
-@dataclass
-class DocumentOutcome(BaseModel):
-    doc_id: str
-    status: str
-    content_sha256: Optional[str] = None
-    token_count: Optional[int] = None
-    chunk_count: Optional[int] = None
-    truncated: Optional[bool] = None
-    error: Optional[DocumentError] = None
-
-
-@dataclass
-class UpsertDocumentsResponse(BaseModel):
-    index_id: str
-    documents: List[DocumentOutcome]
-    upserted_documents: int
-    upserted_chunks: int
-    failed_documents: int
-    usage: Usage
-
-    @property
-    def failed(self) -> List[DocumentOutcome]:
-        """Outcomes with ``status == "failed"``. A 200 response can still contain failures."""
-        return [d for d in self.documents if d.status == "failed"]
-
-    @property
-    def retryable(self) -> List[DocumentOutcome]:
-        """Failed outcomes whose error says resending the same document may succeed."""
-        return [d for d in self.failed if d.error is not None and d.error.retryable]
 
 
 @dataclass
 class StoredChunk(BaseModel):
-    chunk_id: str
     chunk_index: int
-    token_start: int
-    token_end: int
+    char_start: int | None
+    char_end: int | None
     token_count: int
-    char_start: Optional[int]
-    char_end: Optional[int]
-    vectors: Optional[SlotVectors] = None
+    text: str | None = None
+    routing: Tensor | None = None
+    value: Tensor | None = None
 
-    def text(self, document_text: str) -> str:
-        """This chunk's slice of your own copy of the document text (offsets are code points).
-
-        Raises ``ValueError`` for chunks stored by the pilot service, which have no offsets."""
+    def slice(self, document_text: str) -> str:
+        """This chunk's slice of your own copy of the document text (offsets are code points)."""
         if self.char_start is None or self.char_end is None:
-            raise ValueError(f"chunk {self.chunk_id} has no character offsets (stored before v1.3)")
+            raise ValueError(f"chunk {self.chunk_index} has no character offsets (sent as vectors)")
         return document_text[self.char_start : self.char_end]
 
 
 @dataclass
-class StoredDocument(BaseModel):
-    index_id: str
+class Document(BaseModel):
+    """A stored document (``documents.get``)."""
+
     doc_id: str
-    status: str
-    content_sha256: str
+    index_id: str
     metadata: Metadata
+    content_hash: str
     token_count: int
     chunk_count: int
-    chunks: List[StoredChunk]
+    representation_id: str
     created_at: str
     updated_at: str
-    error: Optional[str] = None
+    text: str | None = None
+    chunks: list[StoredChunk] | None = None
+
+
+@dataclass
+class DocumentSummary(BaseModel):
+    doc_id: str
+    metadata: Metadata
+    content_hash: str
+    token_count: int
+    chunk_count: int
+    updated_at: str
 
 
 @dataclass
 class DeleteDocumentResponse(BaseModel):
-    index_id: str
     doc_id: str
     deleted: bool
+    chunk_count: int
+
+
+# ---------------------------------------------------------------------------- operations
+
+
+@dataclass
+class ItemError(BaseModel):
+    code: str
+    message: str
+    retryable: bool
+    """Whether sending the same document again can succeed."""
+
+
+@dataclass
+class OperationItem(BaseModel):
+    """One document's outcome in an operation."""
+
+    position: int
+    doc_id: str
+    status: str
+    attempts: int
+    chunk_count: int | None
+    input_tokens: int | None
+    error: ItemError | None
+    updated_at: str
+
+
+@dataclass
+class OperationCounts(BaseModel):
+    total: int
+    pending: int
+    upserted: int
+    unchanged: int
+    deleted: int
+    not_found: int
+    failed: int
+    cancelled: int
+
+
+@dataclass
+class OperationUsage(BaseModel):
+    input_tokens: int
+    chunks_written: int
+
+
+@dataclass
+class OperationErrorInfo(BaseModel):
+    """Why a ``failed`` operation could not run."""
+
+    code: str
+    message: str
+
+
+@dataclass
+class BaseOperation(BaseModel):
+    """A durable background job that writes to an index (fields shared by :class:`Operation`
+    and :class:`AsyncOperation`)."""
+
+    id: str
+    type: str
+    status: str
+    index_id: str
+    counts: OperationCounts
+    usage: OperationUsage
+    error: OperationErrorInfo | None
+    cancel_requested: bool
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    items: list[OperationItem] | None = None
+
+    @property
+    def done(self) -> bool:
+        """Whether the operation is finished (``completed``, ``failed`` or ``cancelled``)."""
+        return self.status in FINISHED_STATUSES
+
+    @property
+    def succeeded(self) -> bool:
+        """Finished as ``completed`` with no ``failed`` item."""
+        return self.status == "completed" and self.counts.failed == 0
+
+    def _failure_message(self, failed: list[OperationItem]) -> str | None:
+        if self.status == "failed":
+            err = self.error
+            reason = f"{err.code}: {err.message}" if err else "no error given"
+            return f"operation {self.id} failed ({reason})"
+        if failed or self.counts.failed:
+            shown = ", ".join(f"{i.doc_id} ({i.error.code if i.error else 'failed'})" for i in failed[:5])
+            more = "" if len(failed) <= 5 else f" and {len(failed) - 5} more"
+            counts = f"{self.counts.failed} of {self.counts.total} items failed"
+            return f"operation {self.id}: {counts}: {shown}{more}"
+        return None
+
+
+@dataclass
+class Operation(BaseOperation):
+    """An operation returned by the synchronous client. ``wait()`` blocks until it finishes."""
+
+    def refresh(self) -> Operation:
+        """The operation's current state (a new object)."""
+        result: Operation = self._bound_client.operations.get(self.id)
+        return result
+
+    def wait(self, timeout: float | None = None, poll_interval: float | None = None) -> Operation:
+        """Wait until the operation finishes and return it in its final state.
+
+        By default the server is long-polled (``Prefer: wait``); with ``poll_interval`` the
+        operation is polled every ``poll_interval`` seconds (or after ``Retry-After`` when the
+        server sends one). Raises :class:`OperationTimeoutError` after ``timeout`` seconds
+        (``None``: no limit); the operation keeps running on the server."""
+        if self.done:
+            return self
+        result: Operation = self._bound_client.operations.wait(
+            self, timeout=timeout, poll_interval=poll_interval
+        )
+        return result
+
+    def cancel(self) -> Operation:
+        """Cancel it: pending items become ``cancelled``; committed items stay."""
+        result: Operation = self._bound_client.operations.cancel(self.id)
+        return result
+
+    def list_items(self, *, status: str | None = None, limit: int | None = None) -> SyncPage[OperationItem]:
+        """Page through the items (``status="failed"`` for failures)."""
+        page: SyncPage[OperationItem] = self._bound_client.operations.list_items(
+            self.id, status=status, limit=limit
+        )
+        return page
+
+    def failed_items(self) -> list[OperationItem]:
+        """Every item with status ``failed`` (inline when present, else paged from the server)."""
+        if not self.counts.failed:
+            return []
+        if self.items is not None and len(self.items) == self.counts.total:
+            return [i for i in self.items if i.status == "failed"]
+        return list(self.list_items(status="failed", limit=100))
+
+    def raise_for_failures(self) -> Operation:
+        """Raise :class:`OperationFailedError` if the operation failed or any item failed;
+        otherwise return ``self``. Checks the current state (``wait()`` first to check the
+        final one)."""
+        failed = self.failed_items() if self.counts.failed else []
+        message = self._failure_message(failed)
+        if message:
+            raise OperationFailedError(message, self, failed)
+        return self
+
+
+@dataclass
+class AsyncOperation(BaseOperation):
+    """An operation returned by ``AsyncBreadBowl``: the same data, awaitable methods."""
+
+    async def refresh(self) -> AsyncOperation:
+        result: AsyncOperation = await self._bound_client.operations.get(self.id)
+        return result
+
+    async def wait(self, timeout: float | None = None, poll_interval: float | None = None) -> AsyncOperation:
+        """See :meth:`Operation.wait`."""
+        if self.done:
+            return self
+        result: AsyncOperation = await self._bound_client.operations.wait(
+            self, timeout=timeout, poll_interval=poll_interval
+        )
+        return result
+
+    async def cancel(self) -> AsyncOperation:
+        result: AsyncOperation = await self._bound_client.operations.cancel(self.id)
+        return result
+
+    def list_items(
+        self, *, status: str | None = None, limit: int | None = None
+    ) -> AsyncPaginator[OperationItem]:
+        paginator: AsyncPaginator[OperationItem] = self._bound_client.operations.list_items(
+            self.id, status=status, limit=limit
+        )
+        return paginator
+
+    async def failed_items(self) -> list[OperationItem]:
+        if not self.counts.failed:
+            return []
+        if self.items is not None and len(self.items) == self.counts.total:
+            return [i for i in self.items if i.status == "failed"]
+        return [item async for item in self.list_items(status="failed", limit=100)]
+
+    async def raise_for_failures(self) -> AsyncOperation:
+        failed = await self.failed_items() if self.counts.failed else []
+        message = self._failure_message(failed)
+        if message:
+            raise OperationFailedError(message, self, failed)
+        return self
 
 
 # ---------------------------------------------------------------------------- search
@@ -631,21 +975,21 @@ class DeleteDocumentResponse(BaseModel):
 @dataclass
 class SearchResult(BaseModel):
     doc_id: str
-    chunk_id: str
     chunk_index: int
-    token_start: int
-    token_end: int
-    char_start: int
-    char_end: int
     score: float
     routing_score: float
     value_score: float
-    metadata: Metadata
-    explanation: Optional[Explanation] = None
-    vectors: Optional[SlotVectors] = None
+    char_start: int | None
+    char_end: int | None
+    metadata: Metadata | None = None
+    text: str | None = None
+    explanation: Explanation | None = None
+    vectors: SlotVectors | None = None
 
-    def text(self, document_text: str) -> str:
+    def slice(self, document_text: str) -> str:
         """The hit's slice of your own copy of the document (offsets are code points)."""
+        if self.char_start is None or self.char_end is None:
+            raise ValueError(f"{self.doc_id}#{self.chunk_index} has no character offsets")
         return document_text[self.char_start : self.char_end]
 
 
@@ -653,93 +997,156 @@ class SearchResult(BaseModel):
 class SearchResponse(BaseModel):
     index_id: str
     model: ModelRef
-    search_profile: SearchProfile
-    scoring: ScoringParameters
-    top_k: int
-    candidate_k: int
-    query: TextEncoding
-    results: List[SearchResult]
+    search_profile: str
+    results: list[SearchResult]
     usage: Usage
+    query: TextEncoding | None = None
 
     def attribution(
         self,
-        result: Union[int, SearchResult],
+        result: int | SearchResult,
         *,
-        query_text: Optional[str] = None,
+        scoring: ScoringParameters | None = None,
+        query_text: str | None = None,
         coupling: str = "score",
     ) -> Any:
-        """Query-side token attribution of one hit, using this response's ``scoring``. Document
-        text is not stored, so there is no document side (document-slot weights only).
-        Requires ``explain=True``, and ``return_attention=True`` for query tokens."""
+        """Query-side token attribution of one hit (document side: slot weights only).
+
+        Requires ``include=["explanation", "attention"]``. ``scoring`` is the index's
+        ``search_profile.scoring`` (the contract's defaults otherwise)."""
         from ._helpers import token_attribution
 
         res = self.results[result] if isinstance(result, int) else result
         if res.explanation is None:
-            raise ValueError("result has no explanation; search with explain=True")
+            raise ValueError('result has no explanation; search with include=["explanation"]')
         return token_attribution(
             res.explanation,
             query=self.query,
             document=None,
-            scoring=self.scoring,
+            scoring=scoring,
             query_text=query_text,
             coupling=coupling,
         )
 
 
-# ---------------------------------------------------------------------------- usage
+# ---------------------------------------------------------------------------- account
 
 
 @dataclass
-class UsageCounters(BaseModel):
-    """Current-month counters. Totals are decimal strings (``int(x)`` is exact in Python)."""
+class OrganizationLimits(BaseModel):
+    requests_per_minute: int
+    max_concurrent_requests: int
+    monthly_input_tokens: str | None
+    """Billed input tokens per calendar month (a decimal string); ``None``: no cap."""
+    max_stored_chunks: int | None
+    max_indexes: int | None
+    max_pending_items: int
+
+
+@dataclass
+class Organization(BaseModel):
+    id: str
+    name: str
+    status: str
+    plan: str
+    limits: OrganizationLimits
+    created_at: str
+
+
+@dataclass
+class UsageMeters(BaseModel):
+    """Metered usage. Counters are decimal strings (``int(x)`` is exact in Python)."""
 
     input_tokens: str
-    requests: str
-    encodes: str
-    scores: str
+    encode_requests: str
+    rerank_requests: str
+    rerank_documents: str
     searches: str
-    document_upserts: str
-    documents: int
+    documents_upserted: str
+    chunks_upserted: str
 
-    def as_ints(self) -> Dict[str, int]:
+    def as_ints(self) -> dict[str, int]:
         return {f.name: int(getattr(self, f.name)) for f in dataclasses.fields(self)}
 
 
 @dataclass
-class TenantLimits(BaseModel):
-    input_tokens: str
+class StorageTotals(BaseModel):
+    indexes: int
     documents: int
-    requests_per_minute: int
-    max_concurrent_requests: int
+    chunks: int
+    vector_bytes: int
+    text_bytes: int
 
 
 @dataclass
-class RemainingAllowance(BaseModel):
-    input_tokens: str
-    documents: int
+class UsagePeriod(BaseModel):
+    start: str
+    end: str
 
 
 @dataclass
-class KeyRateLimit(BaseModel):
-    requests_per_minute: Optional[int] = None
-    max_concurrent_requests: Optional[int] = None
-
-
-@dataclass
-class CallingApiKey(BaseModel):
-    id: str
-    key_prefix: str
-    scopes: List[str]
-    expires_at: Optional[str]
-    rate_limit: Optional[KeyRateLimit]
-    name: Optional[str] = None
+class UsageRemaining(BaseModel):
+    input_tokens: str | None
+    """Allowance left this period (a decimal string); ``None``: no cap."""
 
 
 @dataclass
 class UsageSummary(BaseModel):
-    period_start: str
-    period_end: str
-    usage: UsageCounters
-    limits: TenantLimits
-    remaining: RemainingAllowance
-    api_key: CallingApiKey
+    organization_id: str
+    period: UsagePeriod
+    meters: UsageMeters
+    storage: StorageTotals
+    limits: OrganizationLimits
+    remaining: UsageRemaining
+
+
+@dataclass
+class DailyUsageGroup(BaseModel):
+    model: str | None = None
+    operation: str | None = None
+    index_id: str | None = None
+
+
+@dataclass
+class DailyUsageRow(BaseModel):
+    date: str
+    group: DailyUsageGroup | None
+    meters: UsageMeters
+    stored_chunks: int | None
+    stored_text_bytes: int | None
+
+
+@dataclass
+class DailyUsage(BaseModel):
+    start: str
+    end: str
+    group_by: str
+    data: list[DailyUsageRow]
+
+
+@dataclass
+class ApiKeyRateLimits(BaseModel):
+    requests_per_minute: int | None = None
+    max_concurrent_requests: int | None = None
+
+
+@dataclass
+class ApiKey(BaseModel):
+    id: str
+    name: str
+    prefix: str
+    scopes: list[str]
+    status: str
+    rate_limits: ApiKeyRateLimits
+    expires_at: str | None
+    revoked_at: str | None
+    revokes_at: str | None
+    last_used_at: str | None
+    created_at: str
+
+
+@dataclass
+class CreatedApiKey(ApiKey):
+    """A new key with its ``secret``, which is shown only once (not in ``repr``)."""
+
+    secret: str = field(repr=False, kw_only=True)

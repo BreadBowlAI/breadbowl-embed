@@ -5,8 +5,9 @@ import math
 import pytest
 
 from breadbowl import (
+    Document,
     Explanation,
-    ScoreResponse,
+    RerankResponse,
     ScoringParameters,
     SearchResponse,
     Tensor,
@@ -16,7 +17,7 @@ from breadbowl import (
     token_attribution,
     token_spans,
 )
-from tests.conftest import example, expanded
+from tests.conftest import example
 
 SCORING = ScoringParameters("logmeanexp", tau_k=0.02, tau_v=0.1, routing_weight=0.75, value_weight=0.25)
 
@@ -33,10 +34,10 @@ def make_explanation() -> Explanation:
     rc = [SCORING.tau_k * (math.log(sum(math.exp(v / SCORING.tau_k) for v in r)) - math.log(3)) for r in sim]
     vc = [0.5, -0.2]
     return Explanation(
-        slot_similarity=Tensor.from_list(sim, axes=["query_slot", "document_slot"]),
-        routing_contribution=Tensor.from_list(rc, axes=["query_slot"], encoding="float"),
-        value_attention=Tensor.from_list(va, axes=["query_slot", "document_slot"]),
-        value_slot_cosine=Tensor.from_list(vc, axes=["query_slot"], encoding="float"),
+        slot_similarity=Tensor.from_list(sim, axes=["query_slot", "document_slot"], dtype="float32"),
+        routing_contribution=Tensor.from_list(rc, axes=["query_slot"], dtype="float32", encoding="float"),
+        value_attention=Tensor.from_list(va, axes=["query_slot", "document_slot"], dtype="float32"),
+        value_slot_cosine=Tensor.from_list(vc, axes=["query_slot"], dtype="float32", encoding="float"),
     )
 
 
@@ -67,9 +68,14 @@ D_ATT = [[[0.5, 0.25, 0.25], [0.0, 0.0, 1.0], [0.2, 0.2, 0.6]]]
 
 
 def encodings():  # type: ignore[no-untyped-def]
-    q = TextEncoding(6, False, QUERY_TOKENS, Tensor.from_list(Q_ATT, axes=["head", "slot", "token"]))
+    q = TextEncoding(
+        6, False, QUERY_TOKENS, Tensor.from_list(Q_ATT, axes=["head", "slot", "token"], dtype="float32")
+    )
     d = TextEncoding(
-        3, False, DOC_TOKENS, Tensor.from_list(D_ATT, axes=["head", "slot", "token"], encoding="float")
+        3,
+        False,
+        DOC_TOKENS,
+        Tensor.from_list(D_ATT, axes=["head", "slot", "token"], dtype="float32", encoding="float"),
     )
     return q, d
 
@@ -148,7 +154,10 @@ def test_shape_mismatches_are_reported() -> None:
     with pytest.raises(ValueError, match="6 tokens but 5"):
         token_attribution(make_explanation(), query=bad)
     wrong_slots = TextEncoding(
-        6, False, QUERY_TOKENS, Tensor.from_list([Q_ATT[0][:1]], axes=["head", "slot", "token"])
+        6,
+        False,
+        QUERY_TOKENS,
+        Tensor.from_list([Q_ATT[0][:1]], axes=["head", "slot", "token"], dtype="float32"),
     )
     with pytest.raises(ValueError, match="1 slots"):
         token_attribution(make_explanation(), query=wrong_slots)
@@ -237,7 +246,9 @@ def test_attribution_spans_merge_overlaps_and_keep_token_weights(name: str) -> N
     for j in range(3):
         raw = [float((j + 1) * (t + 1) % 7 + 1) for t in range(n)]
         rows.append([v / sum(raw) for v in raw])
-    document = TextEncoding(n, False, tokens, Tensor.from_list([rows], axes=["head", "slot", "token"]))
+    document = TextEncoding(
+        n, False, tokens, Tensor.from_list([rows], axes=["head", "slot", "token"], dtype="float32")
+    )
     att = token_attribution(make_explanation(), document=document, scoring=SCORING, document_text=text)
     assert att.document_tokens is not None and len(att.document_tokens) == n  # unmerged per token
     spans = att.document_spans()
@@ -251,42 +262,42 @@ def test_attribution_spans_merge_overlaps_and_keep_token_weights(name: str) -> N
     assert math.fsum(s.weight for s in spans) == pytest.approx(att.total, abs=1e-6)
 
 
-def test_score_response_attribution_on_contract_example() -> None:
-    res = ScoreResponse.from_dict(expanded("score", 200, "explained"))
-    att = res.attribution(0, query_text="refund policy", document_text="Refunds accepted.")
-    assert att.query_tokens is not None and len(att.query_tokens) == res.query.token_count
-    # The tokenizer adds no special tokens: every token is template or input.
-    assert {t.segment for t in res.query.tokens or []} <= {"template", "input"}
-    assert [s.text for s in att.query_spans()] == ["refund", " policy"]
-    assert [s.text for s in att.document_spans()] == ["Ref", "unds", " accepted", "."]
-    exp = res.results[0].explanation
-    assert exp is not None
-    assert att.total == pytest.approx(exp.score(res.scoring))
-    # The example's own numbers satisfy routing_score = mean(routing_contribution) to 2 decimals.
-    assert exp.routing_score() == pytest.approx(res.results[0].routing_score, abs=0.01)
+def test_rerank_response_attribution() -> None:
+    q, d = encodings()
+    res = RerankResponse.from_dict(example("rerank"))
+    res.query = q
+    res.results[0].encoding = d
+    exp = make_explanation()
+    res.results[0].explanation = exp
+    att = res.attribution(0, query_text=QUERY_TEXT, document_text=DOC_TEXT)
+    direct = token_attribution(
+        exp, query=q, document=d, scoring=res.scoring, query_text=QUERY_TEXT, document_text=DOC_TEXT
+    )
+    assert att == direct
+    assert att.total == pytest.approx(exp.score(res.scoring), abs=1e-6)
+    assert [s.text for s in att.query_spans()] == ["h", "é", "llo", " world"]
+    assert [s.text for s in att.document_spans()] == ["a", "b"]
 
 
 def test_attribution_requires_explanation() -> None:
-    res = ScoreResponse.from_dict(example("score", 200, "basic"))
+    res = RerankResponse.from_dict(example("rerank"))
     with pytest.raises(ValueError, match="explain=True"):
         res.attribution(0)
     search = SearchResponse.from_dict(example("searchIndex"))
-    with pytest.raises(ValueError, match="explain=True"):
+    with pytest.raises(ValueError, match="explanation"):
         search.attribution(0)
 
 
 def test_search_attribution_is_query_side_only() -> None:
     q, _ = encodings()
-    body = example("searchIndex")
-    search = SearchResponse.from_dict(body)
+    search = SearchResponse.from_dict(example("searchIndex"))
     search.query = q
     exp = make_explanation()
     search.results[0].explanation = exp
-    # The response carries its own scoring parameters; no second call is needed.
-    att = search.attribution(0, query_text=QUERY_TEXT)
+    att = search.attribution(0, scoring=SCORING, query_text=QUERY_TEXT)
     assert att.document_tokens is None and att.query_tokens is not None
     assert len(att.document_slot_weights) == 3
-    assert att.total == pytest.approx(exp.score(search.scoring), abs=1e-6)
+    assert att.total == pytest.approx(exp.score(SCORING), abs=1e-6)
     assert [s.text for s in att.query_spans()] == ["h", "é", "llo", " world"]
 
 
@@ -302,13 +313,14 @@ def test_no_renormalisation_needed_for_float32_explanations() -> None:
         assert math.fsum(row) == pytest.approx(att.query_slot_scores[i], abs=1e-7)
 
 
-def test_pilot_chunks_without_offsets() -> None:
-    from breadbowl import StoredDocument
-
+def test_chunks_without_offsets() -> None:
     body = example("getDocument")
     body["chunks"][0]["char_start"] = None
     body["chunks"][0]["char_end"] = None
-    chunk = StoredDocument.from_dict(body).chunks[0]
+    chunk = Document.from_dict(body).chunks[0]  # type: ignore[index]
     assert chunk.char_start is None
     with pytest.raises(ValueError, match="no character offsets"):
-        chunk.text("anything")
+        chunk.slice("anything")
+    with_offsets = Document.from_dict(example("getDocument")).chunks[0]  # type: ignore[index]
+    text = example("getDocument")["text"]
+    assert with_offsets.slice(text) == text[with_offsets.char_start : with_offsets.char_end]

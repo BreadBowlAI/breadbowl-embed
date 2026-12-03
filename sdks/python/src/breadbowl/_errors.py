@@ -1,14 +1,20 @@
-"""Typed exceptions mapped from the contract's ``{error: {code, message}}`` envelope."""
+"""Typed exceptions mapped from the contract's ``{"error": {code, message, issues?, details?}}``
+envelope.
+
+There is one class per HTTP status (``NotFoundError``, ``RateLimitError``, ...) and one per known
+error code, subclassing its status class (``QueueFullError(RateLimitError)``). An unknown code,
+or a known code arriving with an unexpected status, maps to the status class, as the contract
+requires. Typed properties expose each code's ``details`` (``x-error-details``).
+"""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Type, TypeVar, cast
+from collections.abc import Mapping
+from typing import Any
 
 import httpx
 
 from ._generated import ERROR_DETAILS
-
-_T = TypeVar("_T")
 
 __all__ = [
     "BreadBowlError",
@@ -21,34 +27,43 @@ __all__ = [
     "AuthenticationError",
     "ApiKeyExpiredError",
     "PermissionDeniedError",
-    "TenantSuspendedError",
+    "OrganizationSuspendedError",
     "InsufficientScopeError",
     "NotFoundError",
     "ConflictError",
     "IndexNameConflictError",
-    "IndexNotReadyError",
-    "ModelRevisionUnavailableError",
-    "RepresentationUnavailableError",
+    "ModelUnavailableError",
+    "OperationFinishedError",
+    "ApiKeyRevokedError",
     "IdempotencyRequestInProgressError",
+    "GoneError",
+    "ModelRetiredError",
     "PayloadTooLargeError",
     "UnsupportedMediaTypeError",
     "UnprocessableEntityError",
     "RequestValidationError",
     "InvalidCursorError",
     "UnsupportedModelError",
+    "ModelDeprecatedError",
+    "UnsupportedByModelError",
     "UnsupportedSearchProfileError",
     "UnsupportedFilterError",
     "AttentionLimitExceededError",
-    "DocumentLimitExceededError",
-    "ChunkLimitExceededError",
-    "IndexChunkLimitExceededError",
+    "RepresentationMismatchError",
+    "InvalidVectorsError",
+    "QuotaExceededError",
+    "ScopeNotGrantableError",
     "IdempotencyKeyReusedError",
     "RateLimitError",
     "RateLimitExceededError",
     "ConcurrencyLimitExceededError",
+    "QueueFullError",
     "UsageLimitExceededError",
     "InternalServerError",
     "ServiceUnavailableError",
+    "OperationError",
+    "OperationTimeoutError",
+    "OperationFailedError",
     "error_class_for",
 ]
 
@@ -64,7 +79,7 @@ class TensorDecodeError(BreadBowlError, ValueError):
 class APIConnectionError(BreadBowlError):
     """The request never produced an HTTP response (DNS, TCP, TLS, connection reset)."""
 
-    def __init__(self, message: str, *, request: Optional[httpx.Request] = None) -> None:
+    def __init__(self, message: str, *, request: httpx.Request | None = None) -> None:
         super().__init__(message)
         self.request = request
 
@@ -76,9 +91,7 @@ class APITimeoutError(APIConnectionError):
 class APIResponseError(BreadBowlError):
     """A 2xx response whose body is not the JSON the contract promises."""
 
-    def __init__(
-        self, message: str, *, status_code: int, request_id: Optional[str], body: Any = None
-    ) -> None:
+    def __init__(self, message: str, *, status_code: int, request_id: str | None, body: Any = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.request_id = request_id
@@ -86,10 +99,12 @@ class APIResponseError(BreadBowlError):
 
 
 class APIStatusError(BreadBowlError):
-    """A non-2xx response. ``code`` is the stable machine-readable error code.
+    """A non-2xx response.
 
-    Subclasses exist per status and per known code; an unknown code maps to its status class,
-    as the contract requires.
+    ``code`` is the stable machine-readable error code, ``message`` the human explanation,
+    ``issues`` the problems of a ``validation_error`` (``path``, ``code``, ``message``),
+    ``details`` the structured data of codes listed in ``x-error-details`` and ``request_id``
+    the ``x-request-id`` to quote when reporting a problem.
     """
 
     status_code: int = 0
@@ -99,73 +114,82 @@ class APIStatusError(BreadBowlError):
         message: str,
         *,
         status_code: int,
-        code: Optional[str],
-        request_id: Optional[str],
-        details: Optional[Dict[str, Any]] = None,
-        issues: Optional[List[Dict[str, Any]]] = None,
-        retry_after: Optional[float] = None,
-        headers: Optional[Mapping[str, str]] = None,
+        code: str | None,
+        request_id: str | None,
+        details: dict[str, Any] | None = None,
+        issues: list[dict[str, Any]] | None = None,
+        retry_after: float | None = None,
+        headers: Mapping[str, str] | None = None,
         body: Any = None,
     ) -> None:
         self.message = message
         self.status_code = status_code
         self.code = code
         self.request_id = request_id
-        self.details: Dict[str, Any] = details or {}
-        self.issues: List[Dict[str, Any]] = issues or []
+        self.details: dict[str, Any] = details or {}
+        self.issues: list[dict[str, Any]] = issues or []
         self.retry_after = retry_after
         self.headers: Mapping[str, str] = headers or {}
         self.body = body
         rid = f" (request id {request_id})" if request_id else ""
         super().__init__(f"{status_code} {code or 'error'}: {message}{rid}")
 
-    def details_for(self, code: str) -> Optional[Dict[str, Any]]:
+    def details_for(self, code: str) -> dict[str, Any] | None:
         """``details`` if this error has ``code`` and the contract defines details for it
         (``x-error-details``); ``breadbowl.types`` has a TypedDict for each shape."""
         if self.code != code or code not in ERROR_DETAILS or not self.details:
             return None
         return self.details
 
-    def _detail(self, name: str, kind: Type[_T]) -> Optional[_T]:
+    def _str(self, name: str) -> str | None:
         value = self.details.get(name)
-        if isinstance(value, kind) and not isinstance(value, bool):
-            return value
-        return None
+        return value if isinstance(value, str) else None
 
-    def _str_list(self, name: str) -> Optional[List[str]]:
+    def _int(self, name: str) -> int | None:
         value = self.details.get(name)
-        if isinstance(value, list) and all(isinstance(v, str) for v in value):
-            return cast(List[str], value)
-        return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def _list(self, name: str) -> list[Any] | None:
+        value = self.details.get(name)
+        return value if isinstance(value, list) else None
 
 
 class BadRequestError(APIStatusError):
+    """400 ``bad_request``: the request could not be parsed."""
+
     status_code = 400
 
 
 class AuthenticationError(APIStatusError):
+    """401: the key is missing, malformed, unknown or revoked."""
+
     status_code = 401
 
 
 class ApiKeyExpiredError(AuthenticationError):
-    pass
+    """401 ``api_key_expired``: the key passed its ``expires_at``."""
 
 
 class PermissionDeniedError(APIStatusError):
     status_code = 403
 
 
-class TenantSuspendedError(PermissionDeniedError):
-    pass
+class OrganizationSuspendedError(PermissionDeniedError):
+    """403 ``organization_suspended``."""
 
 
 class InsufficientScopeError(PermissionDeniedError):
+    """403 ``insufficient_scope``: the key lacks ``required_scope``."""
+
     @property
-    def required_scope(self) -> Optional[str]:
-        return self._detail("required_scope", str)
+    def required_scope(self) -> str | None:
+        return self._str("required_scope")
 
 
 class NotFoundError(APIStatusError):
+    """404 ``not_found``: the model, index, document, operation or key does not exist (or belongs
+    to another organization)."""
+
     status_code = 404
 
 
@@ -174,54 +198,74 @@ class ConflictError(APIStatusError):
 
 
 class IndexNameConflictError(ConflictError):
+    """409 ``index_name_conflict``: an index with this name exists."""
+
     @property
-    def index_id(self) -> Optional[str]:
+    def index_id(self) -> str | None:
         """The existing index with that name."""
-        return self._detail("index_id", str)
+        return self._str("index_id")
 
 
-class IndexNotReadyError(ConflictError):
-    @property
-    def index_status(self) -> Optional[str]:
-        """``creating`` (retried automatically) or ``error`` (delete and recreate)."""
-        return self._detail("status", str)
-
-
-class ModelRevisionUnavailableError(ConflictError):
-    @property
-    def model(self) -> Optional[Dict[str, str]]:
-        """``{"id", "revision"}`` of the model the index is pinned to."""
-        value = self.details.get("model")
-        return cast(Dict[str, str], value) if isinstance(value, dict) else None
-
-
-class RepresentationUnavailableError(ConflictError):
-    """The pinned model revision is served, but with another representation (for example another
-    compute dtype). Not retried: it resolves when the deployment serves the pinned representation
-    again; otherwise create a new index and re-ingest."""
+class ModelUnavailableError(ConflictError):
+    """409 ``model_unavailable``: the index's model or representation is not served. Not
+    retried: it resolves only if the deployment serves the model again."""
 
     @property
-    def representation(self) -> Optional[Dict[str, Any]]:
-        """The representation the index is pinned to."""
-        value = self.details.get("representation")
-        return cast(Dict[str, Any], value) if isinstance(value, dict) else None
+    def model(self) -> str | None:
+        return self._str("model")
 
     @property
-    def served(self) -> Optional[Dict[str, Any]]:
-        """What the deployment serves now (``None`` while it cannot tell)."""
-        value = self.details.get("served")
-        return cast(Dict[str, Any], value) if isinstance(value, dict) else None
+    def representation_id(self) -> str | None:
+        return self._str("representation_id")
+
+    @property
+    def reason(self) -> str | None:
+        """``not_served`` or ``representation_changed``."""
+        return self._str("reason")
+
+
+class OperationFinishedError(ConflictError):
+    """409 ``operation_finished``: the operation already finished (``status``)."""
+
+    @property
+    def status(self) -> str | None:
+        return self._str("status")
+
+
+class ApiKeyRevokedError(ConflictError):
+    """409 ``api_key_revoked``: a revoked key cannot be rotated."""
 
 
 class IdempotencyRequestInProgressError(ConflictError):
-    pass
+    """409 ``idempotency_request_in_progress``: a request with this ``Idempotency-Key`` is still
+    running. Retried automatically after ``Retry-After``."""
+
+
+class GoneError(APIStatusError):
+    status_code = 410
+
+
+class ModelRetiredError(GoneError):
+    """410 ``model_retired``: ``replacement`` names the successor, if any."""
+
+    @property
+    def model(self) -> str | None:
+        return self._str("model")
+
+    @property
+    def replacement(self) -> str | None:
+        return self._str("replacement")
 
 
 class PayloadTooLargeError(APIStatusError):
+    """413 ``payload_too_large``."""
+
     status_code = 413
 
 
 class UnsupportedMediaTypeError(APIStatusError):
+    """415 ``unsupported_media_type``."""
+
     status_code = 415
 
 
@@ -230,102 +274,141 @@ class UnprocessableEntityError(APIStatusError):
 
 
 class RequestValidationError(UnprocessableEntityError):
-    """``validation_error``: see ``issues`` for each problem (``path``, ``code``, ``message``)."""
+    """422 ``validation_error``: see ``issues`` for each problem (``path``, ``code``, ``message``)."""
 
 
 class InvalidCursorError(UnprocessableEntityError):
-    pass
+    """422 ``invalid_cursor``: a cursor was reused with another list or other filters."""
 
 
 class UnsupportedModelError(UnprocessableEntityError):
+    """422 ``unsupported_model``: ``available`` lists the served ids and aliases."""
+
     @property
-    def served(self) -> Optional[List[str]]:
-        """Model ids and aliases this deployment serves."""
-        return self._str_list("served")
+    def model(self) -> str | None:
+        return self._str("model")
+
+    @property
+    def available(self) -> list[str] | None:
+        return self._list("available")
+
+
+class ModelDeprecatedError(UnprocessableEntityError):
+    """422 ``model_deprecated``: deprecated models cannot get new indexes."""
+
+    @property
+    def model(self) -> str | None:
+        return self._str("model")
+
+    @property
+    def sunset_at(self) -> str | None:
+        return self._str("sunset_at")
+
+    @property
+    def replacement(self) -> str | None:
+        return self._str("replacement")
+
+
+class UnsupportedByModelError(UnprocessableEntityError):
+    """422 ``unsupported_by_model``: the model does not support ``feature``."""
+
+    @property
+    def model(self) -> str | None:
+        return self._str("model")
+
+    @property
+    def feature(self) -> str | None:
+        return self._str("feature")
 
 
 class UnsupportedSearchProfileError(UnprocessableEntityError):
     @property
-    def search_profiles(self) -> Optional[List[str]]:
-        """Profile names the model offers."""
-        return self._str_list("search_profiles")
+    def search_profile(self) -> str | None:
+        return self._str("search_profile")
+
+    @property
+    def available(self) -> list[str] | None:
+        return self._list("available")
 
 
 class UnsupportedFilterError(UnprocessableEntityError):
-    @property
-    def field(self) -> Optional[str]:
-        return self._detail("field", str)
+    """422 ``unsupported_filter``: ``path`` locates the condition in ``filter``."""
 
     @property
-    def supported_operations(self) -> Optional[List[str]]:
-        return self._str_list("supported_operations")
+    def path(self) -> list[str | int] | None:
+        return self._list("path")
 
     @property
-    def declared_type(self) -> Optional[str]:
-        return self._detail("declared_type", str)
+    def reason(self) -> str | None:
+        return self._str("reason")
 
 
 class AttentionLimitExceededError(UnprocessableEntityError):
     @property
-    def requested_values(self) -> Optional[int]:
-        return self._detail("requested_values", int)
+    def limit(self) -> int | None:
+        return self._int("limit")
 
     @property
-    def limit(self) -> Optional[int]:
-        return self._detail("limit", int)
+    def requested(self) -> int | None:
+        return self._int("requested")
 
 
-class DocumentLimitExceededError(UnprocessableEntityError):
-    @property
-    def limit(self) -> Optional[int]:
-        return self._detail("limit", int)
+class RepresentationMismatchError(UnprocessableEntityError):
+    """422 ``representation_mismatch``: precomputed vectors of another representation."""
 
     @property
-    def current(self) -> Optional[int]:
-        return self._detail("current", int)
+    def expected(self) -> str | None:
+        """The index's (or model's) representation id."""
+        return self._str("expected")
 
     @property
-    def new_documents(self) -> Optional[int]:
-        return self._detail("new_documents", int)
+    def received(self) -> str | None:
+        return self._str("received")
 
 
-class ChunkLimitExceededError(UnprocessableEntityError):
-    """The documents of one upsert chunk into more than ``limits.max_chunks_per_upsert`` chunks.
-    ``documents.upsert_batched`` splits the batch and retries automatically."""
-
-    @property
-    def limit(self) -> Optional[int]:
-        return self._detail("limit", int)
+class InvalidVectorsError(UnprocessableEntityError):
+    """422 ``invalid_vectors``: shapes do not match or routing slots are not L2-normalized."""
 
     @property
-    def requested(self) -> Optional[int]:
-        return self._detail("requested", int)
-
-
-class IndexChunkLimitExceededError(UnprocessableEntityError):
-    """After the upsert the index would hold more than ``limits.max_chunks_per_index`` chunks:
-    ``current + requested - replaced > limit``. Splitting the request does not help; delete
-    documents or use another index. ``documents.upsert_batched`` does not retry it."""
+    def path(self) -> list[str | int] | None:
+        return self._list("path")
 
     @property
-    def limit(self) -> Optional[int]:
-        return self._detail("limit", int)
+    def reason(self) -> str | None:
+        return self._str("reason")
+
+
+class QuotaExceededError(UnprocessableEntityError):
+    """422 ``quota_exceeded``: ``quota`` is ``indexes``, ``stored_chunks``, ``index_chunks``,
+    ``chunks_per_document`` or ``api_keys``."""
 
     @property
-    def current(self) -> Optional[int]:
-        return self._detail("current", int)
+    def quota(self) -> str | None:
+        return self._str("quota")
 
     @property
-    def requested(self) -> Optional[int]:
-        return self._detail("requested", int)
+    def limit(self) -> int | None:
+        return self._int("limit")
 
     @property
-    def replaced(self) -> Optional[int]:
-        return self._detail("replaced", int)
+    def current(self) -> int | None:
+        return self._int("current")
+
+    @property
+    def requested(self) -> int | None:
+        return self._int("requested")
+
+
+class ScopeNotGrantableError(UnprocessableEntityError):
+    """422 ``scope_not_grantable``: a key can only grant scopes it holds."""
+
+    @property
+    def scopes(self) -> list[str] | None:
+        return self._list("scopes")
 
 
 class IdempotencyKeyReusedError(UnprocessableEntityError):
-    pass
+    """422 ``idempotency_key_reused``: the same ``Idempotency-Key`` with another body."""
 
 
 class RateLimitError(APIStatusError):
@@ -333,15 +416,37 @@ class RateLimitError(APIStatusError):
 
 
 class RateLimitExceededError(RateLimitError):
-    pass
+    """429 ``rate_limit_exceeded``: retried automatically after ``Retry-After``."""
 
 
 class ConcurrencyLimitExceededError(RateLimitError):
-    pass
+    """429 ``concurrency_limit_exceeded``: retried automatically after ``Retry-After``."""
+
+
+class QueueFullError(RateLimitError):
+    """429 ``queue_full``: too many pending operation items; retried after ``Retry-After``."""
+
+    @property
+    def pending_items(self) -> int | None:
+        return self._int("pending_items")
+
+    @property
+    def limit(self) -> int | None:
+        return self._int("limit")
 
 
 class UsageLimitExceededError(RateLimitError):
-    """The monthly input-token allowance is exhausted; ``retry_after`` points at next month."""
+    """429 ``usage_limit_exceeded``: the period's allowance is exhausted. Never retried;
+    ``retry_after`` points at the next period."""
+
+    @property
+    def limit(self) -> str | None:
+        """The period's allowance (a decimal string)."""
+        return self._str("limit")
+
+    @property
+    def period_end(self) -> str | None:
+        return self._str("period_end")
 
 
 class InternalServerError(APIStatusError):
@@ -354,43 +459,71 @@ class ServiceUnavailableError(APIStatusError):
     status_code = 503
 
 
-_BY_CODE: Dict[str, Type[APIStatusError]] = {
+class OperationError(BreadBowlError):
+    """Base class of problems with an operation's outcome (not HTTP errors)."""
+
+    def __init__(self, message: str, operation: Any) -> None:
+        super().__init__(message)
+        self.operation = operation
+
+
+class OperationTimeoutError(OperationError, TimeoutError):
+    """``Operation.wait(timeout=...)`` ran out of time. ``operation`` is its last state; the
+    operation keeps running on the server."""
+
+
+class OperationFailedError(OperationError):
+    """Raised by ``raise_for_failures()``: the operation failed as a whole (``operation.error``)
+    or some items failed (``failed_items``)."""
+
+    def __init__(self, message: str, operation: Any, failed_items: list[Any]) -> None:
+        super().__init__(message, operation)
+        self.failed_items = failed_items
+
+
+_BY_CODE: dict[str, type[APIStatusError]] = {
     "bad_request": BadRequestError,
     "authentication_failed": AuthenticationError,
     "api_key_expired": ApiKeyExpiredError,
-    "tenant_suspended": TenantSuspendedError,
+    "organization_suspended": OrganizationSuspendedError,
     "insufficient_scope": InsufficientScopeError,
     "not_found": NotFoundError,
     "index_name_conflict": IndexNameConflictError,
-    "index_not_ready": IndexNotReadyError,
-    "model_revision_unavailable": ModelRevisionUnavailableError,
-    "representation_unavailable": RepresentationUnavailableError,
+    "model_unavailable": ModelUnavailableError,
+    "operation_finished": OperationFinishedError,
+    "api_key_revoked": ApiKeyRevokedError,
     "idempotency_request_in_progress": IdempotencyRequestInProgressError,
+    "model_retired": ModelRetiredError,
     "payload_too_large": PayloadTooLargeError,
     "unsupported_media_type": UnsupportedMediaTypeError,
     "validation_error": RequestValidationError,
     "invalid_cursor": InvalidCursorError,
     "unsupported_model": UnsupportedModelError,
+    "model_deprecated": ModelDeprecatedError,
+    "unsupported_by_model": UnsupportedByModelError,
     "unsupported_search_profile": UnsupportedSearchProfileError,
     "unsupported_filter": UnsupportedFilterError,
     "attention_limit_exceeded": AttentionLimitExceededError,
-    "document_limit_exceeded": DocumentLimitExceededError,
-    "chunk_limit_exceeded": ChunkLimitExceededError,
-    "index_chunk_limit_exceeded": IndexChunkLimitExceededError,
+    "representation_mismatch": RepresentationMismatchError,
+    "invalid_vectors": InvalidVectorsError,
+    "quota_exceeded": QuotaExceededError,
+    "scope_not_grantable": ScopeNotGrantableError,
     "idempotency_key_reused": IdempotencyKeyReusedError,
     "rate_limit_exceeded": RateLimitExceededError,
     "concurrency_limit_exceeded": ConcurrencyLimitExceededError,
+    "queue_full": QueueFullError,
     "usage_limit_exceeded": UsageLimitExceededError,
     "internal_error": InternalServerError,
     "service_unavailable": ServiceUnavailableError,
 }
 
-_BY_STATUS: Dict[int, Type[APIStatusError]] = {
+_BY_STATUS: dict[int, type[APIStatusError]] = {
     400: BadRequestError,
     401: AuthenticationError,
     403: PermissionDeniedError,
     404: NotFoundError,
     409: ConflictError,
+    410: GoneError,
     413: PayloadTooLargeError,
     415: UnsupportedMediaTypeError,
     422: UnprocessableEntityError,
@@ -399,7 +532,7 @@ _BY_STATUS: Dict[int, Type[APIStatusError]] = {
 }
 
 
-def _status_class(status: int) -> Type[APIStatusError]:
+def _status_class(status: int) -> type[APIStatusError]:
     if status in _BY_STATUS:
         return _BY_STATUS[status]
     if status >= 500:
@@ -407,7 +540,7 @@ def _status_class(status: int) -> Type[APIStatusError]:
     return APIStatusError
 
 
-def error_class_for(status: int, code: Optional[str]) -> Type[APIStatusError]:
+def error_class_for(status: int, code: str | None) -> type[APIStatusError]:
     """The exception class for a status and code. A known code only wins when its status
     matches; anything else is handled by status, as the contract requires."""
     base = _status_class(status)

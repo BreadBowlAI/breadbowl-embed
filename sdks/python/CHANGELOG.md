@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.2.0
+
+**Breaking: targets the v2 API only** (`sdks/openapi/bb-embed.v2.yaml`, `info.version` 2.0.0,
+paths under `/v2`). 0.2.0 cannot talk to v1 deployments; stay on 0.1.x for those. Most v1 calls
+changed shape, so code written for 0.1 needs updating.
+
+### Removed or replaced (from 0.1)
+
+- `score()` is replaced by `rerank()` (`RerankResponse`, `results[].index`, `top_n`).
+- `indexes.search(index, ...)` is now `client.search(index, ...)` (also `client.index(ref).search`).
+- `documents.upsert()` queues an operation and returns an `Operation` instead of per-document
+  results; `upsert_batched()`, `BatchUpsertError` and `upsert_timeout` are replaced by
+  `ingest()`.
+- `encode(return_=...)` is now `encode(include=...)`; `usage.get()` is now `usage.summary()`.
+- Error classes follow the v2 error codes: `TenantSuspendedError` → `OrganizationSuspendedError`;
+  `IndexNotReadyError`, `ModelRevisionUnavailableError`, `RepresentationUnavailableError`,
+  `DocumentLimitExceededError`, `ChunkLimitExceededError` and `IndexChunkLimitExceededError` are
+  gone (the v2 contract has no such codes).
+- `Tensor.from_list()` encodes float16 by default (the contract's default dtype).
+
+### Added
+
+- Every v2 operation, sync (`BreadBowl`) and async (`AsyncBreadBowl`): `models`, `encode`,
+  `rerank`, `tokenize`, `indexes` (create, list, get, update, delete; by id or name),
+  `indexes.documents` (upsert, upsert_vectors, put, get with `include`, list with
+  `doc_id_prefix`, metadata update with merge/replace/remove, delete, delete many by ids or
+  filter), `search`, `operations` (list, get, list_items, cancel, wait), `api_keys` (list,
+  create, get, update, revoke, rotate), `organization.get`, `usage.summary` and `usage.daily`,
+  `health.live` and `health.ready`.
+- Operations: `wait=N` on every call that creates one (`Prefer: wait=N`, at most 60 s; `200` when
+  it finished, `202` otherwise), `Operation.wait(timeout, poll_interval)` with long polling and
+  `Retry-After`, `failed_items()`, `raise_for_failures()`, `cancel()`, `refresh()`,
+  `OperationFailedError` and `OperationTimeoutError`.
+- `ingest(index, documents, batch_size, concurrency, on_progress, checkpoint)`: streaming bulk
+  upserts from an iterable or a JSONL file; batches within the model's document and byte limits;
+  concurrent operations; deterministic idempotency keys; resumable checkpoints; local validation;
+  failed documents reported with their position and code (`IngestResult`, `IngestFailure`,
+  `IngestProgress`, `IngestError`).
+- The `breadbowl` command line (`login`, `logout`, `models`, `indexes`, `ingest`, `search`,
+  `docs`, `ops`, `keys`, `usage`, `tokenize`), with human or `--json` output and exit codes per
+  failure class. `breadbowl login` stores the key in `$XDG_CONFIG_HOME/breadbowl/credentials.json`
+  (mode 0600); the clients fall back to it after the arguments and the environment.
+- `BREADBOWL_BASE_URL`; per-call `timeout`, `max_retries`, `extra_headers` and `request_id`
+  (`x-request-id`).
+- Error classes for every v2 code, including `QueueFullError`, `QuotaExceededError`,
+  `RepresentationMismatchError`, `InvalidVectorsError`, `ModelRetiredError` (410),
+  `ModelDeprecatedError`, `OperationFinishedError`, `ApiKeyRevokedError` and
+  `ScopeNotGrantableError`, with typed `details`. `ModelDeprecationWarning` for responses with
+  `Deprecation`/`Sunset` headers.
+- `ResponseMeta` gains `location`, `retry_after`, `preference_applied`, `deprecation` and
+  `sunset`.
+- Tensors: `Tensor.from_array()` encodes numpy arrays, torch tensors and lists (float16
+  little-endian base64 by default, float32 or JSON floats on request, overflow and non-finite
+  checks); `Tensor.to_torch()`; `byte_order`.
+- The library bridge (`pip install "breadbowl[embed]"`): `EncodeResponse.to_embeddings()` /
+  `ato_embeddings()` return `breadbowl_embed.Embeddings` labelled with the model's
+  `model_representation_id`; `search(vectors=..., representation_id=...)`, `upsert_vectors()` and
+  documents with precomputed `chunks` take library `Embeddings`, numpy or torch vectors with an
+  explicit representation id (a string or any object with `.id`). The library is imported only
+  when used. `EncodeResponse.to_numpy()`.
+- `compute_representation_id()` and `Representation.compute_id()`, checked against the shared
+  conformance cases.
+- Depends on `httpx` and `anyio`; extras `numpy` and `embed`.
+
 ## 0.1.0
 
 First release, built against the bb-embed v1.3 public contract (`sdks/openapi/bb-embed.v1.yaml`,

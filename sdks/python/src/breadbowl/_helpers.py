@@ -1,7 +1,8 @@
 """Helpers that turn the raw model data into something you can show a person.
 
 ``token_attribution`` decomposes a pair's score exactly over query slots, slot pairs and tokens
-using only what ``score``/``search`` return with ``explain=True`` and ``return_attention=True``:
+using only what ``rerank`` returns with ``explain=True`` and ``include_attention=True`` (or
+``search`` with ``include=["explanation", "attention"]``, query side only):
 
 * Per query slot ``i`` the score share is
   ``s[i] = (routing_weight · routing_contribution[i] + value_weight · value_slot_cosine[i]) / n_query_slots``,
@@ -30,8 +31,9 @@ weights stay available unmerged in ``query_tokens``/``document_tokens``.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
 
 from ._models import Explanation, ScoringParameters, Token
 from ._tensor import Tensor
@@ -60,17 +62,17 @@ class TokenSpan:
     start: int
     end: int
     text: str
-    positions: Tuple[int, ...]
-    tokens: Tuple[Token, ...]
+    positions: tuple[int, ...]
+    tokens: tuple[Token, ...]
 
 
-def _merge(items: Iterable[Tuple[int, int, int]]) -> List[Tuple[int, int, List[int]]]:
+def _merge(items: Iterable[tuple[int, int, int]]) -> list[tuple[int, int, list[int]]]:
     """Merge ``(start, end, position)`` ranges that overlap into ``(start, end, positions)``.
 
     Two ranges overlap when one starts before the other ends; identical ranges and a range nested
     in another (``[4, 6)`` and ``[5, 6)``) merge too. Touching ranges (``[0, 4)``, ``[4, 6)``) stay
     separate. The result is sorted, non-overlapping and keeps every position."""
-    merged: List[Tuple[int, int, List[int]]] = []
+    merged: list[tuple[int, int, list[int]]] = []
     for start, end, position in sorted(items):
         if merged:
             m_start, m_end, positions = merged[-1]
@@ -89,14 +91,14 @@ def _check_offsets(text: str, position: int, start: int, end: int) -> None:
         )
 
 
-def token_spans(text: str, tokens: Sequence[Token]) -> List[TokenSpan]:
+def token_spans(text: str, tokens: Sequence[Token]) -> list[TokenSpan]:
     """The input tokens' coverage of ``text`` as merged, non-overlapping spans in text order.
 
     Template and special tokens are skipped. Overlapping offsets (a character split across
     byte-level tokens) are merged, so the spans' ``text`` concatenates to ``text`` for a complete
     tokenization. Python strings index by code point, the API's unit, so slicing is direct; every
     offset is checked against ``text``."""
-    items: List[Tuple[int, int, int]] = []
+    items: list[tuple[int, int, int]] = []
     for position, token in enumerate(tokens):
         if token.start is None or token.end is None:
             continue
@@ -117,12 +119,12 @@ class TokenWeight:
     merged spans. ``token.text`` is the token's display string."""
 
     position: int
-    token: Optional[Token]
+    token: Token | None
     weight: float
-    text: Optional[str] = None
+    text: str | None = None
 
     @property
-    def span(self) -> Optional[Tuple[int, int]]:
+    def span(self) -> tuple[int, int] | None:
         return self.token.span if self.token is not None else None
 
 
@@ -134,11 +136,11 @@ class SpanWeight:
     start: int
     end: int
     weight: float
-    positions: Tuple[int, ...]
-    text: Optional[str] = None
+    positions: tuple[int, ...]
+    text: str | None = None
 
 
-def _spans(weights: Optional[List[TokenWeight]], text: Optional[str]) -> List[SpanWeight]:
+def _spans(weights: list[TokenWeight] | None, text: str | None) -> list[SpanWeight]:
     if weights is None:
         return []
     by_position = {w.position: w for w in weights}
@@ -159,30 +161,30 @@ def _spans(weights: Optional[List[TokenWeight]], text: Optional[str]) -> List[Sp
 class TokenAttribution:
     total: float
     """``Σ_i s[i]``; equals the result's ``score`` (up to float32 rounding)."""
-    query_slot_scores: List[float]
+    query_slot_scores: list[float]
     """``s[i]``: each query slot's share of the score."""
-    slot_pairs: List[List[float]]
+    slot_pairs: list[list[float]]
     """``P[i][j]``: share of the score flowing from query slot ``i`` to document slot ``j``."""
-    document_slot_weights: List[float]
+    document_slot_weights: list[float]
     """``Σ_i P[i][j]``."""
-    query_tokens: Optional[List[TokenWeight]]
+    query_tokens: list[TokenWeight] | None
     """One weight per query token, unmerged (``None`` without query attention)."""
-    document_tokens: Optional[List[TokenWeight]]
+    document_tokens: list[TokenWeight] | None
     """One weight per document token, unmerged (``None`` without document attention, e.g. search)."""
-    query_text: Optional[str] = field(default=None, repr=False)
-    document_text: Optional[str] = field(default=None, repr=False)
+    query_text: str | None = field(default=None, repr=False)
+    document_text: str | None = field(default=None, repr=False)
 
-    def query_spans(self) -> List[SpanWeight]:
+    def query_spans(self) -> list[SpanWeight]:
         """Merged, non-overlapping weights per span of the query text (input tokens only), in text
         order. Use these to highlight; each span's weight is the sum of its tokens' weights."""
         return _spans(self.query_tokens, self.query_text)
 
-    def document_spans(self) -> List[SpanWeight]:
+    def document_spans(self) -> list[SpanWeight]:
         """Merged, non-overlapping weights per span of the document text (see ``query_spans``)."""
         return _spans(self.document_tokens, self.document_text)
 
 
-def attention_matrix(attention: Tensor, head: Optional[int] = None) -> List[List[float]]:
+def attention_matrix(attention: Tensor, head: int | None = None) -> list[list[float]]:
     """Slot→token attention as ``[slots][tokens]``: one head, or the mean over heads."""
     if attention.ndim != 3:
         raise ValueError(f"attention must have shape [heads, slots, tokens], got {list(attention.shape)}")
@@ -205,15 +207,15 @@ def attention_matrix(attention: Tensor, head: Optional[int] = None) -> List[List
     return [[v / heads for v in row] for row in out]
 
 
-def _matrix(t: Tensor, rows: int, cols: int, name: str) -> List[List[float]]:
+def _matrix(t: Tensor, rows: int, cols: int, name: str) -> list[list[float]]:
     if list(t.shape) != [rows, cols]:
         raise ValueError(f"{name} has shape {list(t.shape)}, expected [{rows}, {cols}]")
     flat = t.flat()
     return [flat[r * cols : (r + 1) * cols] for r in range(rows)]
 
 
-def _softmax_rows(m: List[List[float]], tau: float) -> List[List[float]]:
-    out = []
+def _softmax_rows(m: list[list[float]], tau: float) -> list[list[float]]:
+    out: list[list[float]] = []
     for row in m:
         top = max(row)
         exps = [math.exp((v - top) / tau) for v in row]
@@ -223,13 +225,13 @@ def _softmax_rows(m: List[List[float]], tau: float) -> List[List[float]]:
 
 
 def _token_weights(
-    slot_weights: List[float],
-    attention: Optional[Tensor],
-    tokens: Optional[Sequence[Token]],
-    text: Optional[str],
-    head: Optional[int],
+    slot_weights: list[float],
+    attention: Tensor | None,
+    tokens: Sequence[Token] | None,
+    text: str | None,
+    head: int | None,
     side: str,
-) -> Optional[List[TokenWeight]]:
+) -> list[TokenWeight] | None:
     if attention is None:
         return None
     a = attention_matrix(attention, head)
@@ -255,17 +257,17 @@ def token_attribution(
     *,
     query: Any = None,
     document: Any = None,
-    scoring: Optional[ScoringParameters] = None,
+    scoring: ScoringParameters | None = None,
     coupling: str = "score",
-    query_text: Optional[str] = None,
-    document_text: Optional[str] = None,
-    head: Optional[int] = None,
+    query_text: str | None = None,
+    document_text: str | None = None,
+    head: int | None = None,
 ) -> TokenAttribution:
     """Decompose a pair score over slot pairs and query/document tokens (see module docs).
 
     ``query``/``document`` are the ``TextEncoding`` objects of the response (``response.query``,
-    ``result.document``); their ``attention`` (and ``tokens``) must have been requested. Either
-    side may be ``None``. ``scoring`` supplies the weights and ``tau_k`` (``ScoreResponse.scoring``
+    ``result.encoding``); their ``attention`` (and ``tokens``) must have been requested. Either
+    side may be ``None``. ``scoring`` supplies the weights and ``tau_k`` (``RerankResponse.scoring``
     or the index's ``search_profile.scoring``); without it the contract defaults are used.
     ``head`` picks one attention head instead of the mean over heads.
     """

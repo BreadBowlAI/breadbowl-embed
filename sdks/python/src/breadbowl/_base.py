@@ -3,18 +3,19 @@ and async clients)."""
 
 from __future__ import annotations
 
-import email.utils
 import json
 import os
 import random
-import time
 import uuid
+import warnings
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple, TypeVar, Union
+from typing import Any, TypedDict
 from urllib.parse import quote
 
 import httpx
 
+from ._config import load_credentials
 from ._errors import (
     APIConnectionError,
     APIResponseError,
@@ -23,33 +24,43 @@ from ._errors import (
     BreadBowlError,
     error_class_for,
 )
-from ._generated import DEFAULT_BASE_URL, OPERATIONS, Operation
-from ._models import ResponseMeta
+from ._generated import DEFAULT_BASE_URL, OPERATIONS, Endpoint
+from ._models import BaseModel, Index, Model, Representation, ResponseMeta
+from ._utils import REQUEST_ID, parse_retry_after
 from ._version import __version__
+
+__all__ = ["BaseClient", "Call", "RequestOptions", "ModelDeprecationWarning"]
 
 USER_AGENT = f"breadbowl-python/{__version__}"
 DEFAULT_TIMEOUT = 60.0
-# The contract: upserts run at about 2.5-3.5 chunks/s on the hosted CPU, so a request at the
-# chunk limit takes 40-60 s (longer when queued); it recommends client timeouts of at least 120 s.
-DEFAULT_UPSERT_TIMEOUT = 180.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_RETRY_WAIT = 60.0
 INITIAL_BACKOFF = 0.5
 MAX_BACKOFF = 8.0
-
-# How an operation may be retried.
-#   probe: health checks report the current state; never retried.
-#   retry: everything else, following the contract's guidance. Mutations carry one
-#          Idempotency-Key for all attempts; encode/score/search store nothing and only 2xx
-#          responses are billed, so a failed attempt can be retried without double billing.
-RetryKind = str
+# Extra read time on top of ``Prefer: wait=N`` (and putDocument's default 30 s wait).
+WAIT_MARGIN = 15.0
+PUT_DOCUMENT_DEFAULT_WAIT = 30.0
+MAX_PREFER_WAIT = 60
 
 
-def retry_kind(operation_id: str, op: Operation) -> RetryKind:
-    return "retry" if op.authenticated else "probe"
+class ModelDeprecationWarning(UserWarning):
+    """A response concerned a deprecated model (``Deprecation``/``Sunset`` headers)."""
 
 
-T = TypeVar("T")
+class RequestOptions(TypedDict, total=False):
+    """Per-call options accepted by every method as keyword arguments.
+
+    * ``timeout``: seconds (or an ``httpx.Timeout``) for this call instead of the client's.
+    * ``max_retries``: retries for this call instead of the client's.
+    * ``extra_headers``: more headers (``traceparent``, ...).
+    * ``request_id``: sent as ``x-request-id`` (1–128 characters of ``A-Za-z0-9._:-``) and echoed
+      by the server; quote it when reporting a problem.
+    """
+
+    timeout: float | httpx.Timeout | None
+    max_retries: int
+    extra_headers: Mapping[str, str]
+    request_id: str
 
 
 @dataclass
@@ -58,130 +69,171 @@ class Call[T]:
 
     operation_id: str
     parse: Callable[[Any, ResponseMeta], T]
-    path_params: Dict[str, str] = field(default_factory=dict)
-    query: Optional[Dict[str, Any]] = None
+    path_params: dict[str, str] = field(default_factory=dict)
+    query: dict[str, Any] | None = None
     body: Any = None
-    idempotency_key: Optional[str] = None
+    idempotency_key: str | None = None
+    prefer_wait: int | None = None
     # Non-2xx statuses whose body is parsed as a result instead of raised (readyz's 503).
-    accept_statuses: Tuple[int, ...] = ()
-    # Per-call timeout overriding the client's (upserts are slow).
-    timeout: Union[float, httpx.Timeout, None] = None
+    accept_statuses: tuple[int, ...] = ()
+    # Minimum read timeout this call needs (long polls).
+    min_read_timeout: float | None = None
+    options: RequestOptions = field(default_factory=lambda: RequestOptions())
 
     @property
-    def operation(self) -> Operation:
+    def endpoint(self) -> Endpoint:
         return OPERATIONS[self.operation_id]
 
 
-def compact(values: Mapping[str, Any]) -> Dict[str, Any]:
-    """Drop ``None`` values: the contract rejects unknown or null fields, so omitted means default."""
-    return {k: v for k, v in values.items() if v is not None}
+@dataclass
+class Prepared:
+    method: str
+    url: str
+    headers: dict[str, str]
+    content: bytes | None
+    timeout: float | httpx.Timeout | None
+    max_retries: int
+    idempotency_key: str | None
+    retryable: bool
 
 
-def query_value(value: Any) -> Any:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return value
-
-
-def require_id(name: str, value: Any) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"{name} must be a non-empty string, got {value!r}")
-    return value
-
-
-def parse_retry_after(value: Optional[str]) -> Optional[float]:
-    if value is None:
+def prefer_wait(wait: float | None) -> int | None:
+    """``wait`` seconds as the integer N of ``Prefer: wait=N`` (0–60)."""
+    if wait is None:
         return None
-    value = value.strip()
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            when = email.utils.parsedate_to_datetime(value)
-        except (TypeError, ValueError, IndexError):
-            return None
-        if when is None:
-            return None
-        seconds = when.timestamp() - time.time()
-    return max(0.0, seconds)
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or wait != wait:
+        raise TypeError(f"wait must be a number of seconds, got {wait!r}")
+    if wait < 0 or wait > MAX_PREFER_WAIT:
+        raise ValueError(
+            f"wait must be between 0 and {MAX_PREFER_WAIT} seconds (the server's limit), got {wait}; "
+            "call .wait(timeout=...) on the returned operation to wait longer"
+        )
+    whole = int(wait)
+    return whole if whole == wait else whole + 1
+
+
+def _raise_timeout(base: float | httpx.Timeout | None, minimum: float | None) -> float | httpx.Timeout | None:
+    if minimum is None or base is None:
+        return base
+    if isinstance(base, httpx.Timeout):
+        if base.read is None or base.read >= minimum:
+            return base
+        return httpx.Timeout(connect=base.connect, read=minimum, write=base.write, pool=base.pool)
+    return max(float(base), minimum)
 
 
 class BaseClient:
+    _is_async = False
+
     def __init__(
         self,
-        api_key: Optional[str],
+        api_key: str | None,
         *,
-        base_url: Optional[str],
-        timeout: Union[float, httpx.Timeout, None],
+        base_url: str | None,
+        timeout: float | httpx.Timeout | None,
         max_retries: int,
         max_retry_wait: float,
-        default_headers: Optional[Mapping[str, str]],
-        upsert_timeout: Union[float, httpx.Timeout, None] = None,
+        default_headers: Mapping[str, str] | None,
     ) -> None:
         key = api_key if api_key is not None else os.environ.get("BREADBOWL_API_KEY")
+        url = base_url or os.environ.get("BREADBOWL_BASE_URL")
+        if not key:
+            # Stored credentials (`breadbowl login`) are used as a pair: their base URL applies
+            # only with their key, so a key from the environment never goes to a stored URL.
+            stored = load_credentials()
+            if stored is not None and stored.api_key:
+                key = stored.api_key
+                url = url or stored.base_url
         if not key:
             raise BreadBowlError(
-                "No API key. Pass api_key=... or set the BREADBOWL_API_KEY environment variable."
+                "No API key. Pass api_key=..., set BREADBOWL_API_KEY or run `breadbowl login`."
             )
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
         self.api_key = key
-        self.base_url = (base_url or os.environ.get("BREADBOWL_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-        self.timeout: Union[float, httpx.Timeout, None] = DEFAULT_TIMEOUT if timeout is None else timeout
-        self.upsert_timeout: Union[float, httpx.Timeout, None] = (
-            DEFAULT_UPSERT_TIMEOUT if upsert_timeout is None else upsert_timeout
-        )
+        self.base_url = (url or DEFAULT_BASE_URL).rstrip("/")
+        self.timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT if timeout is None else timeout
         self.max_retries = max_retries
         self.max_retry_wait = max_retry_wait
-        self.default_headers: Dict[str, str] = dict(default_headers or {})
+        self.default_headers: dict[str, str] = dict(default_headers or {})
+        # Representations by representation id and models by id and alias, learnt from responses.
+        self._representations: dict[str, Representation] = {}
+        self._models: dict[str, Model] = {}
+        self._deprecations_seen: set[str] = set()
 
     # ------------------------------------------------------------------ request building
-    def _url(self, op: Operation, path_params: Mapping[str, str]) -> str:
-        path = op.path
+    def _url(self, endpoint: Endpoint, path_params: Mapping[str, str]) -> str:
+        path = endpoint.path
         for name, value in path_params.items():
             # One path segment each: "/" in a doc_id is sent as %2F.
             path = path.replace("{" + name + "}", quote(value, safe=""))
         return self.base_url + path
 
-    def _headers(self, call: Call[Any]) -> Dict[str, str]:
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-            **self.default_headers,
-        }
-        if call.operation.authenticated:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        if call.body is not None:
-            headers["Content-Type"] = "application/json"
-        if call.idempotency_key is not None:
-            headers["Idempotency-Key"] = call.idempotency_key
-        return headers
-
-    @staticmethod
-    def _content(call: Call[Any]) -> Optional[bytes]:
-        if call.body is None:
-            return None
-        # allow_nan=False: metadata numbers must be finite; fail here rather than with a 400.
-        return json.dumps(call.body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
-            "utf-8"
-        )
-
     @staticmethod
     def new_idempotency_key() -> str:
         return str(uuid.uuid4())
 
+    @staticmethod
+    def _content(body: Any) -> bytes | None:
+        if body is None:
+            return None
+        # allow_nan=False: metadata numbers must be finite; fail here rather than with a 422.
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    def _prepare(self, call: Call[Any]) -> Prepared:
+        endpoint = call.endpoint
+        options = call.options
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT, **self.default_headers}
+        if endpoint.authenticated:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if call.body is not None:
+            headers["Content-Type"] = "application/json"
+        key = call.idempotency_key
+        if endpoint.idempotency_key:
+            key = key or self.new_idempotency_key()  # one key for every attempt of this call
+            headers["Idempotency-Key"] = key
+        elif key is not None:
+            raise ValueError(f"{call.operation_id} does not take an Idempotency-Key")
+        min_read = call.min_read_timeout
+        if call.prefer_wait is not None:
+            if not endpoint.prefer:
+                raise ValueError(f"{call.operation_id} does not take Prefer: wait")
+            headers["Prefer"] = f"wait={call.prefer_wait}"
+            min_read = max(min_read or 0.0, call.prefer_wait + WAIT_MARGIN)
+        request_id = options.get("request_id")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not REQUEST_ID.match(request_id):
+                raise ValueError("request_id must be 1-128 characters of A-Za-z0-9._:-")
+            headers["x-request-id"] = request_id
+        headers.update(options.get("extra_headers") or {})
+        timeout = options.get("timeout", self.timeout)
+        max_retries = options.get("max_retries", self.max_retries)
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        return Prepared(
+            method=endpoint.method,
+            url=self._url(endpoint, call.path_params),
+            headers=headers,
+            content=self._content(call.body),
+            timeout=_raise_timeout(timeout, min_read),
+            max_retries=max_retries,
+            idempotency_key=key,
+            # Health probes report the current state; everything else follows the contract.
+            retryable=endpoint.authenticated,
+        )
+
     # ------------------------------------------------------------------ responses
     @staticmethod
-    def _meta(response: httpx.Response, call: Call[Any]) -> ResponseMeta:
+    def _meta(response: httpx.Response, prepared: Prepared) -> ResponseMeta:
         return ResponseMeta(
             request_id=response.headers.get("x-request-id"),
             status_code=response.status_code,
             headers={k.lower(): v for k, v in response.headers.items()},
-            idempotency_key=call.idempotency_key,
+            idempotency_key=prepared.idempotency_key,
         )
 
-    def _parse_success(self, response: httpx.Response, call: Call[T]) -> T:
-        meta = self._meta(response, call)
+    def _parse_success[T](self, response: httpx.Response, call: Call[T], prepared: Prepared) -> T:
+        meta = self._meta(response, prepared)
         try:
             data = response.json()
         except ValueError as exc:
@@ -198,7 +250,45 @@ class BaseClient:
                 request_id=meta.request_id,
                 body=data,
             )
-        return call.parse(data, meta)
+        self._warn_deprecation(meta, call)
+        result = call.parse(data, meta)
+        self._adopt(result)
+        return result
+
+    def _warn_deprecation(self, meta: ResponseMeta, call: Call[Any]) -> None:
+        if meta.deprecation is None:
+            return
+        subject = call.path_params.get("model") or call.operation_id
+        if isinstance(call.body, dict) and isinstance(call.body.get("model"), str):
+            subject = call.body["model"]
+        if subject in self._deprecations_seen:
+            return
+        self._deprecations_seen.add(subject)
+        sunset = f"; it retires {meta.sunset}" if meta.sunset else ""
+        warnings.warn(
+            f"the model used by {call.operation_id} ({subject}) is deprecated{sunset}. "
+            "See models.get(...).deprecation for its replacement.",
+            ModelDeprecationWarning,
+            stacklevel=4,
+        )
+
+    def _adopt(self, result: Any) -> None:
+        """Bind models to this client and remember representations and models."""
+        items = getattr(result, "data", None)
+        for obj in [result, *(items if isinstance(items, list) else [])]:
+            if isinstance(obj, BaseModel):
+                obj._bind(self)
+            if isinstance(obj, Model):
+                self._models[obj.id] = obj
+                for alias in obj.aliases or []:
+                    self._models[alias] = obj
+                self._remember(obj.representation)
+            elif isinstance(obj, Index):
+                self._remember(obj.representation)
+
+    def _remember(self, representation: Representation | None) -> None:
+        if isinstance(representation, Representation) and isinstance(representation.id, str):
+            self._representations[representation.id] = representation
 
     @staticmethod
     def _make_error(response: httpx.Response) -> APIStatusError:
@@ -208,9 +298,9 @@ class BaseClient:
             body = response.json()
         except ValueError:
             body = response.text
-        code: Optional[str] = None
+        code: str | None = None
         message = response.reason_phrase or f"HTTP {response.status_code}"
-        details: Optional[Dict[str, Any]] = None
+        details: dict[str, Any] | None = None
         issues = None
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             err = body["error"]
@@ -234,31 +324,34 @@ class BaseClient:
         )
 
     # ------------------------------------------------------------------ retries
-    def _backoff(self, attempt: int) -> float:
+    @staticmethod
+    def _backoff(attempt: int) -> float:
         base: float = min(MAX_BACKOFF, INITIAL_BACKOFF * (2.0**attempt))
         return base * (0.5 + random.random() / 2)
 
     def _retry_delay(
         self,
-        kind: RetryKind,
+        prepared: Prepared,
         attempt: int,
         *,
-        error: Optional[APIStatusError] = None,
-        exc: Optional[Exception] = None,
-    ) -> Optional[float]:
-        """Seconds to wait before the next attempt, or ``None`` to give up."""
-        if kind == "probe" or attempt >= self.max_retries:
+        error: APIStatusError | None = None,
+        exc: Exception | None = None,
+    ) -> float | None:
+        """Seconds to wait before the next attempt, or ``None`` to give up.
+
+        Retried, as the contract says: 429 except ``usage_limit_exceeded``, 409
+        ``idempotency_request_in_progress``, 500/502/503/504, timeouts and connection failures.
+        ``Retry-After`` is honoured; one longer than ``max_retry_wait`` is raised instead."""
+        if not prepared.retryable or attempt >= prepared.max_retries:
             return None
         if exc is not None:
-            return self._backoff(attempt)  # timeouts and connection failures
+            return self._backoff(attempt)
         assert error is not None
         status, code, retry_after = error.status_code, error.code, error.retry_after
         if status == 429:
-            retryable = code != "usage_limit_exceeded"  # that one resets next month
+            retryable = code != "usage_limit_exceeded"
         elif status == 409:
-            retryable = code == "idempotency_request_in_progress" or (
-                code == "index_not_ready" and error.details.get("status") == "creating"
-            )
+            retryable = code == "idempotency_request_in_progress"
         else:
             retryable = status in (500, 502, 503, 504)
         if not retryable:
@@ -267,7 +360,8 @@ class BaseClient:
             return retry_after if retry_after <= self.max_retry_wait else None
         return self._backoff(attempt)
 
-    def _connection_error(self, exc: Exception, request: Optional[httpx.Request]) -> APIConnectionError:
+    @staticmethod
+    def _connection_error(exc: Exception, request: httpx.Request | None) -> APIConnectionError:
         if isinstance(exc, httpx.TimeoutException):
             return APITimeoutError(f"request timed out: {exc}", request=request)
         return APIConnectionError(f"connection failed: {exc}", request=request)
