@@ -50,6 +50,10 @@ def test_api_object_round_trip_and_id_check():
         Representation.from_dict({k: v for k, v in data.items() if k != "dimensions"})
     with pytest.raises(ValueError, match="format"):
         Representation.from_dict({**HOSTED["fields"], "format": "breadbowl_representation_v2"})
+    with pytest.raises(TypeError):
+        Representation.from_dict([("id", HOSTED["id"])])
+    with pytest.raises(TypeError):
+        Dimensions.from_dict([16, 256, 256, 4])
     assert representation.with_stored_dtype("float32").id == HOSTED_FLOAT32_STORAGE
     assert hash(representation) == hash(Representation.from_dict(data))
 

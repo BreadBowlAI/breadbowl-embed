@@ -60,6 +60,8 @@ def test_config_defaults_validation_and_api_shape():
             ChunkingConfig.from_dict(values)
     with pytest.raises(ValueError, match="Unknown chunking fields"):
         ChunkingConfig.from_dict({"max_token": 10})
+    with pytest.raises(TypeError, match="chunking must be an object"):
+        ChunkingConfig.from_dict([("max_tokens", 10)])
     # Checked against the model when max_tokens is resolved (the API's rules).
     with pytest.raises(ValueError, match="chunking.max_tokens .* may not exceed"):
         ChunkingConfig(max_tokens=385).resolve(384)

@@ -9,10 +9,10 @@ the library can be sent to a hosted index (and hosted vectors used locally) exac
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from dataclasses import fields as dataclass_fields
-import re
 
 from .config import canonical_json, fingerprint
 
@@ -55,7 +55,7 @@ class Dimensions:
     @classmethod
     def from_dict(cls, value: Mapping) -> Dimensions:
         if not isinstance(value, Mapping):
-            raise ValueError("dimensions must be an object.")
+            raise TypeError("dimensions must be an object.")
         names = {item.name for item in dataclass_fields(cls)}
         if set(value) != names:
             raise ValueError(f"dimensions needs exactly the keys {sorted(names)}, got {sorted(value)}.")
@@ -124,7 +124,7 @@ class Representation:
         to, so a tampered or mistyped representation is caught before vectors are mixed.
         """
         if not isinstance(value, Mapping):
-            raise ValueError("A representation must be an object.")
+            raise TypeError("A representation must be an object.")
         allowed = set(_FIELD_ORDER) | {"format"}
         unknown = sorted(set(value) - allowed)
         if unknown:

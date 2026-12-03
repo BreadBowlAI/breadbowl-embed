@@ -83,7 +83,7 @@ class ChunkingConfig:
     def from_dict(cls, value: Mapping) -> ChunkingConfig:
         """Parse the API's `ChunkingConfig` (every key optional; unknown keys are rejected)."""
         if not isinstance(value, Mapping):
-            raise ValueError("chunking must be an object.")
+            raise TypeError("chunking must be an object.")
         unknown = sorted(set(value) - set(_CONFIG_KEYS))
         if unknown:
             raise ValueError(f"Unknown chunking fields: {unknown}.")

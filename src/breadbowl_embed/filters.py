@@ -22,10 +22,10 @@ is checked last.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import copy
 import math
 import re
+from collections.abc import Callable, Mapping
 
 OPERATORS = ("eq", "ne", "in", "nin", "gt", "gte", "lt", "lte", "exists")
 LOGICAL_OPERATORS = ("and", "or", "not")
