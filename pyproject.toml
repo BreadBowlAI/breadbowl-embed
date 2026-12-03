@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "breadbowl-embed"
-version = "0.2.0"
+version = "0.3.0"
 description = "BreadBowl routing-value slot embeddings: encode, score, index and search, plus research tools to inspect the model (attention maps, score decomposition, interventions, diagnostics)"
 readme = "README.md"
 license = "Apache-2.0"
