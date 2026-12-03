@@ -161,16 +161,17 @@ class Gen:
             doc = f"The contract's ``{name}`` schema."
 
         def field_type(key: str, sub: Any) -> str:
-            typ = self.py_type(sub)
+            # The type is quoted so references to later definitions (and recursion) resolve
+            # lazily, while NotRequired stays visible at runtime (__required_keys__).
+            typ = repr(self.py_type(sub))
             return typ if key in required else f"NotRequired[{typ}]"
 
         if all(k.isidentifier() and not keyword.iskeyword(k) for k in props):
             lines = [f"class {name}(TypedDict):", f'    """{doc}"""', ""]
             lines.extend(f"    {k}: {field_type(k, v)}" for k, v in props.items())
             return "\n".join(lines)
-        # Keys such as ``and``/``or``/``not`` need the functional syntax, whose values are
-        # evaluated at once: quote them so recursive references resolve lazily.
-        fields = ", ".join(f"{k!r}: {field_type(k, v)!r}" for k, v in props.items())
+        # Keys such as ``and``/``or``/``not`` need the functional syntax.
+        fields = ", ".join(f"{k!r}: {field_type(k, v)}" for k, v in props.items())
         return f"{name} = TypedDict({name!r}, {{{fields}}})\n{name}.__doc__ = {doc!r}"
 
     def alias_lines(self) -> list[str]:
@@ -249,8 +250,6 @@ class Gen:
             "",
             "Do not edit by hand; run ``python scripts/generate_types.py``.",
             '"""',
-            "",
-            "from __future__ import annotations",
             "",
             "from typing import Any, Dict, List, Literal, NamedTuple, NotRequired, Optional, Tuple, "
             "TypedDict, Union",

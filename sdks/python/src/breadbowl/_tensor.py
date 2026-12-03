@@ -185,7 +185,8 @@ class Tensor:
             raise TensorDecodeError(f"tensors have 1 to 3 dimensions, got shape {list(arr.shape)}")
         if not np.isfinite(arr).all():
             raise TensorDecodeError("tensor values must be finite")
-        out = np.ascontiguousarray(arr, dtype=_NUMPY_DTYPE[dtype])
+        with np.errstate(over="ignore"):  # reported below as an error, not a warning
+            out = np.ascontiguousarray(arr, dtype=_NUMPY_DTYPE[dtype])
         if not np.isfinite(out).all():
             raise TensorDecodeError(f"tensor values overflow {dtype}")
         if len(axes) != out.ndim:

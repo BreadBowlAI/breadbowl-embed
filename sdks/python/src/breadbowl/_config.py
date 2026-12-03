@@ -3,7 +3,7 @@
 The file is ``$XDG_CONFIG_HOME/breadbowl/credentials.json`` (``~/.config/breadbowl/`` when
 ``XDG_CONFIG_HOME`` is unset), created with mode 0600 in a 0700 directory. Clients read it last:
 an explicit argument wins over ``BREADBOWL_API_KEY``/``BREADBOWL_BASE_URL``, which win over
-the file.
+the file. The stored base URL is used only together with the stored key.
 """
 
 from __future__ import annotations
@@ -16,7 +16,14 @@ import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
-__all__ = ["StoredCredentials", "config_dir", "credentials_path", "load_credentials", "save_credentials"]
+__all__ = [
+    "StoredCredentials",
+    "config_dir",
+    "credentials_path",
+    "load_credentials",
+    "save_credentials",
+    "delete_credentials",
+]
 
 FILE_NAME = "credentials.json"
 
@@ -71,6 +78,8 @@ def save_credentials(api_key: str, base_url: str | None = None, path: Path | Non
     """Write the credentials atomically with mode 0600 (the directory gets 0700)."""
     path = path or credentials_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
     body = json.dumps({"api_key": api_key, **({"base_url": base_url} if base_url else {})}, indent=2) + "\n"
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     with contextlib.suppress(FileNotFoundError):

@@ -1229,4 +1229,3 @@ def main(argv: Sequence[str] | None = None, *, http_client: httpx.Client | None 
         return EXIT_ERROR
     finally:
         ctx.close()
-

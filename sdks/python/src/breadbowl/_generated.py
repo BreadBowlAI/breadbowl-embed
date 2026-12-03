@@ -3,8 +3,6 @@
 Do not edit by hand; run ``python scripts/generate_types.py``.
 """
 
-from __future__ import annotations
-
 from typing import Any, Dict, List, Literal, NamedTuple, NotRequired, Optional, Tuple, TypedDict, Union
 
 SPEC_VERSION = '2.0.0'
@@ -47,9 +45,9 @@ UpdateDocumentRequestMode = Literal['merge', 'replace']
 class FilterCondition(TypedDict):
     """The contract's ``FilterCondition`` schema."""
 
-    field: MetadataKey
-    op: FilterOperator
-    value: Union[MetadataValue, List[MetadataValue]]
+    field: 'MetadataKey'
+    op: 'FilterOperator'
+    value: 'Union[MetadataValue, List[MetadataValue]]'
 
 
 FilterAnd = TypedDict('FilterAnd', {'and': 'List[Filter]'})
@@ -67,323 +65,323 @@ FilterNot.__doc__ = "The contract's ``FilterNot`` schema."
 class EncodeRequest(TypedDict):
     """The contract's ``EncodeRequest`` schema."""
 
-    model: NotRequired[str]
-    input: TextOrTexts
-    input_type: InputType
-    instruction: NotRequired[Instruction]
-    include: NotRequired[List[EncodeInclude]]
-    encoding_format: NotRequired[EncodingFormat]
-    dtype: NotRequired[TensorDtype]
-    attention_heads: NotRequired[AttentionHeads]
+    model: NotRequired['str']
+    input: 'TextOrTexts'
+    input_type: 'InputType'
+    instruction: NotRequired['Instruction']
+    include: NotRequired['List[EncodeInclude]']
+    encoding_format: NotRequired['EncodingFormat']
+    dtype: NotRequired['TensorDtype']
+    attention_heads: NotRequired['AttentionHeads']
 
 
 class RerankDocument(TypedDict):
     """The contract's ``RerankDocument`` schema."""
 
-    id: NotRequired[str]
-    text: InlineText
-    metadata: NotRequired[Metadata]
+    id: NotRequired['str']
+    text: 'InlineText'
+    metadata: NotRequired['Metadata']
 
 
 class RerankRequest(TypedDict):
     """The contract's ``RerankRequest`` schema."""
 
-    model: NotRequired[str]
-    query: QueryText
-    instruction: NotRequired[Instruction]
-    documents: List[Union[InlineText, RerankDocument]]
-    top_n: NotRequired[int]
-    return_documents: NotRequired[bool]
-    explain: NotRequired[bool]
-    include_attention: NotRequired[bool]
-    attention_heads: NotRequired[AttentionHeads]
-    encoding_format: NotRequired[EncodingFormat]
-    dtype: NotRequired[TensorDtype]
+    model: NotRequired['str']
+    query: 'QueryText'
+    instruction: NotRequired['Instruction']
+    documents: 'List[Union[InlineText, RerankDocument]]'
+    top_n: NotRequired['int']
+    return_documents: NotRequired['bool']
+    explain: NotRequired['bool']
+    include_attention: NotRequired['bool']
+    attention_heads: NotRequired['AttentionHeads']
+    encoding_format: NotRequired['EncodingFormat']
+    dtype: NotRequired['TensorDtype']
 
 
 class TokenizeRequest(TypedDict):
     """The contract's ``TokenizeRequest`` schema."""
 
-    model: NotRequired[str]
-    input: TextOrTexts
-    input_type: InputType
-    instruction: NotRequired[Instruction]
-    include_tokens: NotRequired[bool]
+    model: NotRequired['str']
+    input: 'TextOrTexts'
+    input_type: 'InputType'
+    instruction: NotRequired['Instruction']
+    include_tokens: NotRequired['bool']
 
 
 class ChunkingConfig(TypedDict):
     """Token-window chunking. `max_tokens` may not exceed the model's `document_max_tokens` (its default); `overlap_tokens` must be less than `max_tokens`."""
 
-    strategy: NotRequired[Literal['token_window']]
-    max_tokens: NotRequired[int]
-    overlap_tokens: NotRequired[int]
-    minimum_chunk_tokens: NotRequired[int]
+    strategy: NotRequired["Literal['token_window']"]
+    max_tokens: NotRequired['int']
+    overlap_tokens: NotRequired['int']
+    minimum_chunk_tokens: NotRequired['int']
 
 
 class CreateIndexRequest(TypedDict):
     """The contract's ``CreateIndexRequest`` schema."""
 
-    name: IndexName
-    description: NotRequired[str]
-    labels: NotRequired[Labels]
-    model: NotRequired[str]
-    search_profile: NotRequired[str]
-    chunking: NotRequired[ChunkingConfig]
-    metadata_schema: NotRequired[MetadataSchema]
-    text_retention: NotRequired[TextRetention]
+    name: 'IndexName'
+    description: NotRequired['str']
+    labels: NotRequired['Labels']
+    model: NotRequired['str']
+    search_profile: NotRequired['str']
+    chunking: NotRequired['ChunkingConfig']
+    metadata_schema: NotRequired['MetadataSchema']
+    text_retention: NotRequired['TextRetention']
 
 
 class UpdateIndexRequest(TypedDict):
     """The contract's ``UpdateIndexRequest`` schema."""
 
-    name: NotRequired[IndexName]
-    description: NotRequired[str]
-    labels: NotRequired[Labels]
+    name: NotRequired['IndexName']
+    description: NotRequired['str']
+    labels: NotRequired['Labels']
 
 
 class PrecomputedChunk(TypedDict):
     """One chunk encoded by the caller with the open-source library in the index's representation. Routing shape `[slots, routing_dim]` (L2-normalized rows), value shape `[slots, value_dim]`."""
 
-    routing: Tensor
-    value: Tensor
-    char_start: NotRequired[int]
-    char_end: NotRequired[int]
-    token_count: NotRequired[int]
+    routing: 'Tensor'
+    value: 'Tensor'
+    char_start: NotRequired['int']
+    char_end: NotRequired['int']
+    token_count: NotRequired['int']
 
 
 class Base64Tensor(TypedDict):
     """The contract's ``Base64Tensor`` schema."""
 
-    encoding: Literal['base64']
-    dtype: TensorDtype
-    shape: TensorShape
-    axes: TensorAxes
-    byte_order: Literal['little']
-    data: str
+    encoding: "Literal['base64']"
+    dtype: 'TensorDtype'
+    shape: 'TensorShape'
+    axes: 'TensorAxes'
+    byte_order: "Literal['little']"
+    data: 'str'
 
 
 class FloatTensor(TypedDict):
     """The contract's ``FloatTensor`` schema."""
 
-    encoding: Literal['float']
-    dtype: TensorDtype
-    shape: TensorShape
-    axes: TensorAxes
-    data: Union[FloatArray1D, FloatArray2D, FloatArray3D]
+    encoding: "Literal['float']"
+    dtype: 'TensorDtype'
+    shape: 'TensorShape'
+    axes: 'TensorAxes'
+    data: 'Union[FloatArray1D, FloatArray2D, FloatArray3D]'
 
 
 class DocumentInput(TypedDict):
     """A document to upsert: `text` to be chunked and encoded, or `chunks` you encoded yourself (with `text` optionally, for stored text and offsets)."""
 
-    doc_id: DocId
-    text: NotRequired[DocumentText]
-    metadata: NotRequired[Metadata]
-    chunks: NotRequired[List[PrecomputedChunk]]
+    doc_id: 'DocId'
+    text: NotRequired['DocumentText']
+    metadata: NotRequired['Metadata']
+    chunks: NotRequired['List[PrecomputedChunk]']
 
 
 class UpsertDocumentsRequest(TypedDict):
     """The contract's ``UpsertDocumentsRequest`` schema."""
 
-    documents: List[DocumentInput]
-    representation_id: NotRequired[str]
-    force: NotRequired[bool]
+    documents: 'List[DocumentInput]'
+    representation_id: NotRequired['str']
+    force: NotRequired['bool']
 
 
 class PutDocumentRequest(TypedDict):
     """The contract's ``PutDocumentRequest`` schema."""
 
-    text: NotRequired[DocumentText]
-    metadata: NotRequired[Metadata]
-    chunks: NotRequired[List[PrecomputedChunk]]
-    representation_id: NotRequired[str]
-    force: NotRequired[bool]
+    text: NotRequired['DocumentText']
+    metadata: NotRequired['Metadata']
+    chunks: NotRequired['List[PrecomputedChunk]']
+    representation_id: NotRequired['str']
+    force: NotRequired['bool']
 
 
 class UpdateDocumentRequest(TypedDict):
     """The contract's ``UpdateDocumentRequest`` schema."""
 
-    metadata: NotRequired[Metadata]
-    remove: NotRequired[List[MetadataKey]]
-    mode: NotRequired[Literal['merge', 'replace']]
+    metadata: NotRequired['Metadata']
+    remove: NotRequired['List[MetadataKey]']
+    mode: NotRequired["Literal['merge', 'replace']"]
 
 
 class DeleteDocumentsRequest(TypedDict):
     """The contract's ``DeleteDocumentsRequest`` schema."""
 
-    doc_ids: NotRequired[List[DocId]]
-    filter: NotRequired[Filter]
+    doc_ids: NotRequired['List[DocId]']
+    filter: NotRequired['Filter']
 
 
 class QueryVectors(TypedDict):
     """A query encoded by the caller with the open-source library in the index's representation."""
 
-    routing: Tensor
-    value: Tensor
-    representation_id: str
+    routing: 'Tensor'
+    value: 'Tensor'
+    representation_id: 'str'
 
 
 class SearchRequest(TypedDict):
     """The contract's ``SearchRequest`` schema."""
 
-    query: Union[QueryText, QueryVectors]
-    instruction: NotRequired[Instruction]
-    top_k: NotRequired[int]
-    candidate_k: NotRequired[int]
-    filter: NotRequired[Filter]
-    group_by: NotRequired[Literal['chunk', 'document']]
-    include: NotRequired[List[SearchInclude]]
-    attention_heads: NotRequired[AttentionHeads]
-    encoding_format: NotRequired[EncodingFormat]
-    dtype: NotRequired[TensorDtype]
+    query: 'Union[QueryText, QueryVectors]'
+    instruction: NotRequired['Instruction']
+    top_k: NotRequired['int']
+    candidate_k: NotRequired['int']
+    filter: NotRequired['Filter']
+    group_by: NotRequired["Literal['chunk', 'document']"]
+    include: NotRequired['List[SearchInclude]']
+    attention_heads: NotRequired['AttentionHeads']
+    encoding_format: NotRequired['EncodingFormat']
+    dtype: NotRequired['TensorDtype']
 
 
 class ApiKeyRateLimits(TypedDict):
     """Per-key limits, stricter than the organization's; `null` uses the organization's."""
 
-    requests_per_minute: NotRequired[Optional[int]]
-    max_concurrent_requests: NotRequired[Optional[int]]
+    requests_per_minute: NotRequired['Optional[int]']
+    max_concurrent_requests: NotRequired['Optional[int]']
 
 
 class CreateApiKeyRequest(TypedDict):
     """The contract's ``CreateApiKeyRequest`` schema."""
 
-    name: str
-    scopes: NotRequired[List[ApiKeyScope]]
-    expires_at: NotRequired[str]
-    rate_limits: NotRequired[ApiKeyRateLimits]
+    name: 'str'
+    scopes: NotRequired['List[ApiKeyScope]']
+    expires_at: NotRequired['str']
+    rate_limits: NotRequired['ApiKeyRateLimits']
 
 
 class UpdateApiKeyRequest(TypedDict):
     """The contract's ``UpdateApiKeyRequest`` schema."""
 
-    name: NotRequired[str]
-    scopes: NotRequired[List[ApiKeyScope]]
-    rate_limits: NotRequired[ApiKeyRateLimits]
+    name: NotRequired['str']
+    scopes: NotRequired['List[ApiKeyScope]']
+    rate_limits: NotRequired['ApiKeyRateLimits']
 
 
 class RotateApiKeyRequest(TypedDict):
     """The contract's ``RotateApiKeyRequest`` schema."""
 
-    grace_period_seconds: NotRequired[int]
+    grace_period_seconds: NotRequired['int']
 
 
 class InsufficientScopeDetails(TypedDict):
     """The contract's ``InsufficientScopeDetails`` schema."""
 
-    required_scope: ApiKeyScope
+    required_scope: 'ApiKeyScope'
 
 
 class IndexNameConflictDetails(TypedDict):
     """The contract's ``IndexNameConflictDetails`` schema."""
 
-    index_id: str
+    index_id: 'str'
 
 
 class ModelUnavailableDetails(TypedDict):
     """The contract's ``ModelUnavailableDetails`` schema."""
 
-    model: str
-    representation_id: str
-    reason: Literal['not_served', 'representation_changed']
+    model: 'str'
+    representation_id: 'str'
+    reason: "Literal['not_served', 'representation_changed']"
 
 
 class ModelRetiredDetails(TypedDict):
     """The contract's ``ModelRetiredDetails`` schema."""
 
-    model: str
-    replacement: Optional[str]
+    model: 'str'
+    replacement: 'Optional[str]'
 
 
 class ModelDeprecatedDetails(TypedDict):
     """The contract's ``ModelDeprecatedDetails`` schema."""
 
-    model: str
-    sunset_at: Optional[str]
-    replacement: Optional[str]
+    model: 'str'
+    sunset_at: 'Optional[str]'
+    replacement: 'Optional[str]'
 
 
 class UnsupportedModelDetails(TypedDict):
     """The contract's ``UnsupportedModelDetails`` schema."""
 
-    model: str
-    available: List[str]
+    model: 'str'
+    available: 'List[str]'
 
 
 class UnsupportedByModelDetails(TypedDict):
     """The contract's ``UnsupportedByModelDetails`` schema."""
 
-    model: str
-    feature: str
+    model: 'str'
+    feature: 'str'
 
 
 class UnsupportedSearchProfileDetails(TypedDict):
     """The contract's ``UnsupportedSearchProfileDetails`` schema."""
 
-    search_profile: str
-    available: List[str]
+    search_profile: 'str'
+    available: 'List[str]'
 
 
 class UnsupportedFilterDetails(TypedDict):
     """The contract's ``UnsupportedFilterDetails`` schema."""
 
-    path: List[Union[str, int]]
-    reason: str
+    path: 'List[Union[str, int]]'
+    reason: 'str'
 
 
 class AttentionLimitDetails(TypedDict):
     """The contract's ``AttentionLimitDetails`` schema."""
 
-    limit: int
-    requested: int
+    limit: 'int'
+    requested: 'int'
 
 
 class RepresentationMismatchDetails(TypedDict):
     """The contract's ``RepresentationMismatchDetails`` schema."""
 
-    expected: str
-    received: str
+    expected: 'str'
+    received: 'str'
 
 
 class InvalidVectorsDetails(TypedDict):
     """The contract's ``InvalidVectorsDetails`` schema."""
 
-    path: List[Union[str, int]]
-    reason: str
+    path: 'List[Union[str, int]]'
+    reason: 'str'
 
 
 class QuotaExceededDetails(TypedDict):
     """The contract's ``QuotaExceededDetails`` schema."""
 
-    quota: Literal['indexes', 'stored_chunks', 'index_chunks', 'chunks_per_document', 'api_keys']
-    limit: int
-    current: int
-    requested: NotRequired[int]
+    quota: "Literal['indexes', 'stored_chunks', 'index_chunks', 'chunks_per_document', 'api_keys']"
+    limit: 'int'
+    current: 'int'
+    requested: NotRequired['int']
 
 
 class ScopeNotGrantableDetails(TypedDict):
     """The contract's ``ScopeNotGrantableDetails`` schema."""
 
-    scopes: List[ApiKeyScope]
+    scopes: 'List[ApiKeyScope]'
 
 
 class OperationFinishedDetails(TypedDict):
     """The contract's ``OperationFinishedDetails`` schema."""
 
-    status: OperationStatus
+    status: 'OperationStatus'
 
 
 class UsageLimitDetails(TypedDict):
     """The contract's ``UsageLimitDetails`` schema."""
 
-    limit: CounterString
-    period_end: str
+    limit: 'CounterString'
+    period_end: 'str'
 
 
 class QueueFullDetails(TypedDict):
     """The contract's ``QueueFullDetails`` schema."""
 
-    pending_items: int
-    limit: int
+    pending_items: 'int'
+    limit: 'int'
 
 
 # ------------------------------------------------------------------ scalar, array, map and union aliases

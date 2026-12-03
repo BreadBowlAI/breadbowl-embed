@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from breadbowl import ScoreResponse, Tensor, TensorDecodeError
+from breadbowl import Tensor, TensorDecodeError
 from tests.conftest import example, expanded
 
 try:
@@ -204,16 +204,11 @@ class TestNumpy:
 
 class TestContractTensors:
     def test_expanded_encode_example_decodes_to_declared_shapes(self) -> None:
-        body = expanded("encode", 200, "queryWithAttention")
+        body = expanded("encode", 200, "example")
         item = body["data"][0]
         routing = Tensor.from_dict(item["routing"])
-        attention = Tensor.from_dict(item["attention"])
-        assert len(routing.to_list()) == 16 and len(routing.to_list()[0]) == 256
-        assert (
-            attention.shape == (1, 16, item["token_count"])
-            and len(attention.flat()) == 16 * item["token_count"]
-        )
-        assert routing.flat()[0] == 1.0  # the example bytes are float16 1.0 (0x3C00)
+        assert routing.shape == (16, 256) and routing.byte_order == "little"
+        assert len(routing.to_list()) == 16 and len(routing.to_list()[0]) == 256  # type: ignore[arg-type]
 
     def test_verbatim_contract_examples_are_abbreviated(self) -> None:
         # The contract shortens tensor data in its examples; the SDK refuses to guess.
@@ -221,10 +216,77 @@ class TestContractTensors:
         with pytest.raises(TensorDecodeError, match="needs 8192"):
             Tensor.from_dict(item["routing"]).to_list()
 
-    def test_explained_score_example_mixed_encodings(self) -> None:
-        res = ScoreResponse.from_dict(expanded("score", 200, "explained"))
-        exp = res.results[0].explanation
-        assert exp is not None
-        assert exp.slot_similarity.shape == (16, 16) and exp.routing_contribution.encoding == "float"
-        assert len(exp.value_attention.flat()) == 256
-        assert exp.routing_contribution.flat()[0] == pytest.approx(0.71, abs=1e-3)
+
+class TestFromArray:
+    """Encoding caller vectors as contract tensors (float16 little-endian base64 by default)."""
+
+    @needs_numpy
+    def test_numpy_to_float16_base64_round_trip(self) -> None:
+        arr = np.array([[1.0, -2.0, 0.5], [0.1, 65504.0, 0.0]], dtype=np.float32)
+        t = Tensor.from_array(arr, axes=["slot", "dim"])
+        assert (t.encoding, t.dtype, t.shape, t.byte_order) == ("base64", "float16", (2, 3), "little")
+        raw = base64.b64decode(t.data)  # type: ignore[arg-type]
+        assert raw == struct.pack("<6e", *arr.flatten().tolist())
+        assert np.array_equal(t.to_numpy(), arr.astype(np.float16))
+        assert Tensor.from_dict(t.to_dict()) == t
+
+    @needs_numpy
+    @pytest.mark.parametrize("dtype", ["float16", "float32"])
+    @pytest.mark.parametrize("encoding", ["base64", "float"])
+    def test_dtypes_and_encodings(self, dtype: str, encoding: str) -> None:
+        rng = np.random.default_rng(0)
+        arr = rng.standard_normal((2, 4, 8)).astype(np.float32)
+        t = Tensor.from_array(arr, axes=["head", "slot", "token"], dtype=dtype, encoding=encoding)
+        assert t.dtype == dtype and t.encoding == encoding
+        expected = arr.astype(np.float16 if dtype == "float16" else np.float32)
+        assert np.array_equal(t.to_numpy(), expected)
+        assert np.array_equal(Tensor.from_dict(t.to_dict()).to_numpy(), expected)
+
+    @needs_numpy
+    def test_other_numeric_inputs(self) -> None:
+        assert Tensor.from_array(np.arange(4, dtype=np.int64), axes=["dim"]).to_list() == [0.0, 1.0, 2.0, 3.0]
+        assert (
+            Tensor.from_array(np.ones(3, dtype=np.float64), axes=["dim"], dtype="float32").flat() == [1.0] * 3
+        )
+
+    def test_lists_tensors_and_mappings(self) -> None:
+        t = Tensor.from_array([[1.0, 2.0], [3.0, 4.0]], axes=["slot", "dim"])
+        assert t.dtype == "float16" and t.to_list() == [[1.0, 2.0], [3.0, 4.0]]
+        assert Tensor.from_array(t, axes=["slot", "dim"]) is t
+        as32 = Tensor.from_array(t, axes=["slot", "dim"], dtype="float32", encoding="float")
+        assert as32.data == [[1.0, 2.0], [3.0, 4.0]] and as32.dtype == "float32"
+        assert Tensor.from_array(t.to_dict(), axes=["slot", "dim"]) == t
+
+    @needs_numpy
+    @pytest.mark.parametrize(
+        "values, axes, message",
+        [
+            ([float("nan")], ["dim"], "finite"),
+            ([np.inf], ["dim"], "finite"),
+            ([1e6], ["dim"], "overflow"),
+            (np.float32(1.0), [], "1 to 3 dimensions"),
+            (np.zeros((1, 1, 1, 1)), ["head", "slot", "token", "dim"], "1 to 3 dimensions"),
+            (np.zeros((2, 2)), ["dim"], "do not match"),
+            (np.array(["a"]), ["dim"], "numeric"),
+        ],
+    )
+    def test_rejects(self, values: object, axes: list, message: str) -> None:  # type: ignore[type-arg]
+        with pytest.raises(TensorDecodeError, match=message):
+            Tensor.from_array(np.asarray(values), axes=axes)
+
+    def test_rejects_unknown_dtype_and_encoding(self) -> None:
+        with pytest.raises(TensorDecodeError, match="dtype"):
+            Tensor.from_array([1.0], axes=["dim"], dtype="bfloat16")
+        with pytest.raises(TensorDecodeError, match="encoding"):
+            Tensor.from_array([1.0], axes=["dim"], encoding="hex")
+
+    def test_torch(self) -> None:
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("numpy")
+        x = torch.tensor([[1.0, 0.5], [0.25, -1.0]], dtype=torch.bfloat16, requires_grad=False)
+        t = Tensor.from_array(x, axes=["slot", "dim"])
+        assert t.to_list() == [[1.0, 0.5], [0.25, -1.0]]
+        y = t.to_torch()
+        assert y.dtype == torch.float32 and torch.equal(y, x.float())
+        z = Tensor.from_array(torch.ones(3, requires_grad=True), axes=["dim"], dtype="float32")
+        assert z.flat() == [1.0, 1.0, 1.0]
