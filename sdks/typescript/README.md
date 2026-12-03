@@ -1,7 +1,7 @@
 # @breadbowl/embed
 
-TypeScript client for the BreadBowl Embed API (`bb-embed` v1.3): encoding, scoring, managed
-indexes and search, including the model's raw data:
+TypeScript client for the BreadBowl Embed v2 API: encoding, reranking, managed indexes, search,
+background operations and bulk ingestion, including the model's raw data:
 
 - routing and value slots
 - slot→token attention
@@ -27,23 +27,21 @@ Until the package is published on npm, build it from the repository and install 
 ```bash
 git clone https://github.com/BreadBowlAI/breadbowl-embed.git
 cd breadbowl-embed/sdks/typescript
-pnpm install && pnpm run build && npm pack     # writes breadbowl-embed-0.1.0.tgz
+pnpm install && pnpm run build && npm pack     # writes breadbowl-embed-0.2.0.tgz
 # then, in your project:
-npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-embed-0.1.0.tgz
+npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-embed-0.2.0.tgz
 ```
 
-**Version 0.1.0 targets the v1.3 API**
-([`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml),
-`info.version` 1.3.0).
-It does not work with the older pilot API that some deployments still serve, so set `baseURL` to a
-v1.3 deployment.
+**Version 0.2.0 targets the v2 API**
+([`sdks/openapi/bb-embed.v2.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v2.yaml)):
+every path starts with `/v2`. It does not talk to v1 deployments; use 0.1.x for those.
 
 > [!WARNING]
 > **Never put an account API key in a browser bundle.** Anyone who opens the page can read it and
 > spend your quota. Call the API from your server, or from a server-side proxy that adds the key.
 > The client refuses an API key when it detects a browser page. It never reads one from the
 > environment there, and there is no default key. `dangerouslyAllowBrowser: true` overrides this;
-> use it only for a key that is safe to expose.
+> use it only for a key that is safe to expose. See [Browser use](#browser-use).
 
 ## Quickstart
 
@@ -52,29 +50,42 @@ import { BreadBowl } from '@breadbowl/embed';
 
 const client = new BreadBowl(); // BREADBOWL_API_KEY (Node, Bun, Deno); or { apiKey: '...' }
 
-const res = await client.score({
-  query: 'refund policy',
-  documents: [
-    { doc_id: 'a', text: 'Refunds are available within 30 days.' },
-    { doc_id: 'b', text: 'Keys can be rotated from the dashboard.' },
-  ],
+// Rerank a few texts.
+const ranked = await client.rerank({
+  query: 'How do I rotate a key?',
+  documents: ['Refunds are available within 30 days.', { id: 'keys', text: 'Keys can be rotated from the dashboard.' }],
 });
-for (const r of res.results) console.log(r.doc_id, r.score, r.routing_score, r.value_score);
-console.log(res.requestId); // quote this when you report a problem
-```
+for (const r of ranked.results) console.log(r.index, r.id, r.score);
+console.log(ranked.requestId); // quote this when you report a problem
 
-A plain string document gets its position as `doc_id`: `documents: ['text a', 'text b']`.
+// Or keep documents in an index and search it.
+await client.indexes.create({ name: 'support-articles', text_retention: 'store', metadata_schema: { source: 'string' } });
+await client.ingest('support-articles', [
+  { doc_id: 'doc-1', text: 'Keys can be rotated from the dashboard.', metadata: { source: 'docs' } },
+  { doc_id: 'doc-2', text: 'Refunds are available within 30 days.', metadata: { source: 'faq' } },
+]);
+const hits = await client.search('support-articles', {
+  query: 'rotate a key',
+  top_k: 5,
+  filter: { field: 'source', op: 'eq', value: 'docs' },
+  include: ['metadata', 'text'],
+});
+for (const h of hits.results) console.log(h.doc_id, h.score, h.text);
+```
 
 Deno: `import { BreadBowl } from 'npm:@breadbowl/embed';`
 
-Self-hosted: `new BreadBowl({ apiKey, baseURL: 'http://localhost:8080' })` or set
-`BREADBOWL_BASE_URL`. The default is the contract's server URL (`DEFAULT_BASE_URL`).
+Options: `new BreadBowl({ apiKey, baseURL, timeoutMs, maxRetries, maxRetryWaitMs, fetch, defaultHeaders })`.
+`baseURL` defaults to `BREADBOWL_BASE_URL`, else `https://embed.breadbowl.ai` (`DEFAULT_BASE_URL`).
+For a self-hosted server: `new BreadBowl({ apiKey, baseURL: 'http://localhost:8080' })`.
 
-In a browser, send requests to your own proxy: `new BreadBowl({ apiKey: null, baseURL: '/api/bb' })`.
-The proxy adds the key on the server.
+Request and response fields use the wire names (`input_type`, `top_k`, `doc_id`, ...), and the
+types are the generated contract types (`import type { SearchResponse, components } from '@breadbowl/embed'`).
+Options the SDK adds, and query parameters, are camelCase (`docIdPrefix`, `encodingFormat`,
+`groupBy`, `timeoutMs`).
 
-Request and response fields use the wire names (`input_type`, `top_k`, ...), and the types are
-the generated contract types (`import type { SearchResponse, components } from '@breadbowl/embed'`).
+An index is addressed by its id (`idx_...`) or its name wherever an index is taken; `{ id }`
+(an `Index` object, for example) works too.
 
 ## Encode and tensors
 
@@ -84,73 +95,216 @@ import { decodeTensor } from '@breadbowl/embed';
 const out = await client.encode({
   input: ['Keys can be rotated from the dashboard.'],
   input_type: 'document',
-  return: ['routing', 'value', 'attention', 'tokens'],
+  include: ['routing', 'value', 'attention', 'tokens'],
   attention_heads: 'mean',
 });
 const routing = decodeTensor(out.data[0]!.routing!); // Float32Array + shape + axes
 routing.shape;          // [16, 256]
 routing.get(0, 3);      // one value
 routing.slice(0);       // slot 0 as a Float32Array view
+routing.rows();         // one Float32Array view per slot
 routing.toNested();     // number[][]
 ```
 
-`decodeTensor` decodes little-endian float16 by hand; it does not rely on `Float16Array`. It
-handles float32 and the `float` (nested JSON) encoding too. Values from `float` are rounded to
+Tensors come as float16 base64 by default (`encoding_format: 'float'` and `dtype: 'float32'` are
+request options). `decodeTensor` widens float16 to float32 exactly. It uses the runtime's
+`Float16Array` when there is one and a portable decoder otherwise; both give the same values. It
+handles float32 and the `float` (nested JSON) encoding too; values from `float` are rounded to
 `dtype`, so both encodings decode to the same numbers.
 
 Decoding checks the byte length against `shape × itemsize` and the nesting against `shape`; a
-mismatch throws `TensorDecodeError`.
+mismatch throws `TensorDecodeError`. `encodeTensor` goes the other way (see
+[Precomputed vectors](#precomputed-vectors)).
 
-## Indexes and search
+`client.tokenize({ input, input_type, include_tokens: true })` counts tokens without encoding.
+
+## Rerank
 
 ```ts
-const index = await client.indexes.create({ name: 'support-articles', metadata_schema: { source: 'string' } });
+const res = await client.rerank({
+  query: 'refund policy',
+  documents: ['plain text', { id: 'faq-7', text: 'Refunds are available within 30 days.', metadata: { lang: 'en' } }],
+  top_n: 1,
+  return_documents: true,
+});
+res.results[0]; // { index, id, score, routing_score, value_score, encoding, document }
+res.scoring;    // the parameters the scores were computed with
+```
 
-const up = await client.indexes.documents.upsert(index.id, [
-  { doc_id: 'doc-1', text: 'Keys can be rotated from the dashboard.', metadata: { source: 'docs' } },
-  { doc_id: 'doc-2', text: 'Refunds are available within 30 days.' },
-]);
-// A 200 can still contain per-document failures:
-for (const d of up.documents) if (d.status === 'failed') console.log(d.doc_id, d.error?.code, d.error?.retryable);
+`explain: true` adds the four explanation tensors to every result, `include_attention: true` the
+slot→token attention and tokens. See [Explaining a score](#explaining-a-score).
 
-const hits = await client.indexes.search(index.id, { query: 'How do I rotate a key?', top_k: 5, filter: { source: 'docs' } });
+## Indexes, documents and search
 
-const idx = client.index(index.id); // bound handle
+```ts
+const index = await client.indexes.create({
+  name: 'support-articles',
+  text_retention: 'store', // keep text so search can return it
+  metadata_schema: { source: 'string', year: 'number' },
+});
+await client.indexes.list({ name: 'support-articles' });
+await client.indexes.update('support-articles', { description: 'Help center', labels: { team: 'support' } });
+
+const docs = client.indexes.documents;
+await docs.put('support-articles', 'doc-1', { text: 'Keys can be rotated.', metadata: { year: 2026 } });
+await docs.get('support-articles', 'doc-1', { include: ['chunks', 'text'] });
+await docs.update('support-articles', 'doc-1', { metadata: { source: 'docs' } }); // merge
+await docs.update('support-articles', 'doc-1', { metadata: { year: 2027 }, mode: 'replace' });
+await docs.update('support-articles', 'doc-1', { remove: ['source'] });
+for await (const d of docs.list('support-articles', { docIdPrefix: 'doc-' })) console.log(d.doc_id);
+await docs.delete('support-articles', 'doc-1');
+await docs.deleteMany('support-articles', { doc_ids: ['doc-2', 'doc-3'] });
+await docs.deleteMany('support-articles', { filter: { field: 'year', op: 'lt', value: 2020 } });
+
+const hits = await client.search('support-articles', {
+  query: 'How do I rotate a key?',
+  top_k: 10,
+  filter: { and: [{ field: 'source', op: 'eq', value: 'docs' }, { field: 'year', op: 'gte', value: 2025 }] },
+  include: ['metadata', 'text', 'explanation'],
+});
+await client.search('support-articles', 'rotate key'); // a plain query
+
+const idx = client.index('support-articles'); // calls bound to one index
 await idx.search('rotate key');
-await idx.getDocument('doc-1', { return_vectors: true });
+await idx.documents.get('doc-1');
+await idx.ingest(myDocuments);
 ```
 
-### Many documents
+Document ids are percent-encoded in paths, so any id the API accepts works (`'a/b c'`).
+`upsert`, `put` and `deleteMany` start an [operation](#operations).
 
-One request takes at most 50 documents and `limits.max_chunks_per_upsert` (128) chunks.
-`upsertBatched` takes any number of documents:
+## Operations
 
-- It sends them in batches of `batchSize` (default 50), each with its own `Idempotency-Key`.
-- A batch rejected with `chunk_limit_exceeded` is split into `ceil(requested / limit)` parts and
-  retried, because chunk counts are only known after the server tokenizes.
-- A single document over the limit becomes a failed outcome with code `chunk_limit_exceeded`.
-- The outcomes come back merged, in input order.
-- An index holds at most `limits.max_chunks_per_index` (100,000) chunks. A batch that would take
-  it past that fails with `IndexChunkLimitExceededError`, which is not split or retried: it ends
-  `upsertBatched` with a `BatchUpsertError`. A document refused because a concurrent upsert
-  filled the index is a failed outcome with code `index_chunk_limit_exceeded`.
+Writes to an index run in the background as operations. `upsert` (up to the model's
+`max_documents_per_batch` documents), `put` and `deleteMany` return an `Operation`:
+
+- With `wait: N` (0–60 seconds), the server holds the request until the operation finishes or
+  `N` seconds pass. A finished operation comes back with status 200, a running one with 202 (and
+  `Location` and `Retry-After`). Without `wait`, `upsert` and `deleteMany` return at once and
+  `put` waits up to 30 seconds.
+- A finished operation of at most 100 items carries its `items` inline.
 
 ```ts
-import { BatchUpsertError } from '@breadbowl/embed';
+import { isFinished } from '@breadbowl/embed';
 
-try {
-  const res = await client.indexes.documents.upsertBatched(index.id, myDocuments); // or idx.upsertBatched(...)
-  console.log(res.upsertedDocuments, res.upsertedChunks, res.requestIds, res.failed);
-} catch (err) {
-  if (err instanceof BatchUpsertError) console.log(err.error, err.result.upsertedDocuments, err.pending);
-  else throw err;
-}
+let op = await client.indexes.documents.upsert('support-articles', documents, { wait: 10 });
+op.meta.status; // 200 (finished) or 202 (still running)
+if (!isFinished(op)) op = await client.operations.wait(op, { timeoutMs: 10 * 60_000 });
+
+op.counts; // { total, pending, upserted, unchanged, deleted, not_found, failed, cancelled }
+const failed = await client.operations.failedItems(op); // inline items, or listItems({ status: 'failed' })
+for (const item of failed) console.log(item.position, item.doc_id, item.error?.code);
+
+await client.operations.throwIfFailed(op); // OperationFailedError with .failedItems, or the operation
+await client.operations.wait(op.id, { throwOnFailure: true }); // the same, while waiting
 ```
 
-Upserts are slow: about 2.4 to 3.5 chunks per second on the hosted CPU, so a request at the chunk
-limit takes 40 to 60 s, and longer while other upserts are queued. Upserts use `upsertTimeoutMs`
-(default 180 000 ms; the contract recommends at least 120 s). All other calls use `timeoutMs`
-(60 000 ms). For interactive use, send a few documents at a time.
+`operations.wait(op | id, options)`:
+
+- Pass the operation a call returned and its `Retry-After` is honoured before the first poll.
+- Each poll is a long-poll (`Prefer: wait=N`), held open on the server for up to 60 seconds, so
+  the operation is seen as soon as it finishes. `longPoll: false` uses plain polls that follow
+  `Retry-After`, or back off from `pollIntervalMs` (1 s) to `maxPollIntervalMs` (10 s).
+- `timeoutMs` (default: none) throws `OperationWaitTimeoutError` with the operation as last seen;
+  the operation keeps running on the server. `signal` aborts the wait.
+
+Also: `operations.get(id, { wait })`, `operations.list({ index, status })`,
+`operations.listItems(id, { status })` and `operations.cancel(id)` (a finished operation answers
+`OperationFinishedError`). `isSuccessful(op)` is true when it completed with no failed items.
+
+## Bulk ingest
+
+`client.ingest(index, documents, options)` loads any number of documents: an array, any
+iterable, or an async iterable (a stream, a generator reading a file or a database cursor).
+
+```ts
+const result = await client.ingest('support-articles', readDocuments(), {
+  concurrency: 4, // operations in flight (default 4)
+  onProgress: (p) => console.log(p.event, p.batch.number, p.completed, p.counts),
+  signal: controller.signal,
+});
+result.counts; // { upserted, unchanged, failed }
+result.failed; // [{ position, docId, operationId, error }] in input order
+result.inputTokens;
+```
+
+- **Batches** hold at most the model's `max_documents_per_batch` documents and
+  `max_batch_request_bytes` UTF-8 bytes of JSON, read from the index's model (1000 and 32 MiB if
+  they cannot be read; pass `limits` to skip the lookup). `batchSize` and `maxBatchBytes` lower
+  them. Batches are submitted in input order. A repeated `doc_id` starts a new batch, which is not
+  sent while the batch with the earlier version is in flight, so the input's last version wins.
+- **Idempotency**: each batch is sent with `Idempotency-Key: ingest-<SHA-256 of the index and the
+  batch>` (Web Crypto when available, a portable SHA-256 otherwise). Running the same ingest
+  again, or resuming it, returns the operations already created instead of creating new ones.
+- **Failures**: documents the API rejects are reported by input position. Documents over
+  `max_document_bytes` or `max_chunks_per_document` are not sent; they are reported with
+  `operationId: null` and the code `document_too_large` or `too_many_chunks`. A request that
+  fails after its retries, a failed or cancelled operation, a throwing callback, invalid input or
+  an abort stops the ingest with `IngestError` (`cause`, `result`, `checkpoint`); operations
+  already submitted keep running. A full queue (`queue_full`) is waited out, up to 10 more times.
+- **Checkpoints**: `onCheckpoint` is called, in order and awaited, each time the first
+  `position` documents of the input are done. Store the checkpoint anywhere (it is plain JSON) and
+  pass it as `resumeFrom` with the same input to continue: done documents are skipped and the
+  remaining batches are identical, with the same idempotency keys.
+
+```ts
+// Any runtime: keep the checkpoint where you like.
+const saved = localStorage.getItem('ingest');
+await client.ingest('support-articles', docs, {
+  resumeFrom: saved ? JSON.parse(saved) : null,
+  onCheckpoint: (c) => localStorage.setItem('ingest', JSON.stringify(c)),
+});
+```
+
+On Node, `@breadbowl/embed/node` reads JSONL files and keeps the checkpoint in a file:
+
+```ts
+import { ingestJsonl, readJsonl, FileCheckpoint } from '@breadbowl/embed/node';
+
+// One {"doc_id", "text", "metadata"} object per line. Run it again after a crash or Ctrl-C and
+// it continues from docs.jsonl.checkpoint.json.
+const result = await ingestJsonl(client, 'support-articles', 'docs.jsonl', { concurrency: 8 });
+
+for await (const doc of readJsonl('docs.jsonl')) { /* ... */ } // streaming reader
+const checkpoint = new FileCheckpoint('state.json');           // load(), save(c), clear()
+```
+
+## Precomputed vectors
+
+Vectors computed on your own machine with the `breadbowl-embed` library can be searched with and
+stored, so the text does not have to be sent. They must be in the index's representation
+(`index.representation.id`); the API rejects others with `RepresentationMismatchError`.
+
+```ts
+import { queryVectors, precomputedChunk } from '@breadbowl/embed';
+
+const index = await client.indexes.get('support-articles');
+const representation_id = index.representation.id;
+
+// routing and value are [slots, dim]: number[][], an array of Float32Array rows, a decoded
+// tensor, { data: Float32Array, shape: [16, 256] }, or a contract tensor.
+await client.search('support-articles', {
+  query: queryVectors({ routing, value, representation_id }),
+  top_k: 10,
+});
+
+await client.indexes.documents.upsert('support-articles', {
+  representation_id,
+  documents: [
+    {
+      doc_id: 'doc-9',
+      text: 'Optional: stored if the index keeps text.',
+      chunks: [precomputedChunk({ routing, value, char_start: 0, char_end: 42, token_count: 11 })],
+    },
+  ],
+});
+```
+
+Vectors are sent as float16 base64 by default, which is what an index stores; pass
+`{ dtype: 'float32' }` or `{ encoding: 'float' }` as the second argument for another form.
+`encodeTensor(values, { shape, axes, dtype, encoding })` builds any tensor: values are rounded
+half to even, and non-finite values or values outside the float16 range (|v| ≥ 65520) throw
+`TensorEncodeError`. `ingest` takes documents with `chunks` too (pass `representation_id`).
 
 ## Pagination
 
@@ -162,8 +316,30 @@ await page.nextPage();
 for await (const index of client.indexes.list()) console.log(index.name); // every page
 ```
 
+Every list works the same way: models, indexes, documents, operations, operation items and API
+keys. Filters are kept on every page, and `signal` stops the iteration.
+
 The contract guarantees that `next_cursor` is a string exactly when `has_more` is true. A server
 that breaks this makes `nextPage()` throw `APIResponseError` instead of stopping silently.
+
+## Models, API keys, organization and usage
+
+```ts
+await client.models.list();
+const model = await client.models.get('breadbowl-embed'); // limits, representation, search profiles
+
+const key = await client.apiKeys.create({ name: 'ingest worker', scopes: ['indexes:read', 'indexes:write'] });
+key.secret; // shown only once
+await client.apiKeys.update(key.id, { rate_limits: { requests_per_minute: 60 } });
+await client.apiKeys.rotate(key.id, { grace_period_seconds: 3600 }); // a new secret; the old one works for an hour
+await client.apiKeys.revoke(key.id);
+
+await client.organization.get();
+const usage = await client.usage.summary(); // this period's meters, storage, limits and what remains
+await client.usage.daily({ start: '2026-12-01', end: new Date(), groupBy: 'index' });
+```
+
+`client.health.live()` and `client.health.ready()` call the unauthenticated probes.
 
 ## Offsets are code points
 
@@ -174,9 +350,9 @@ emoji or another character outside the BMP. Use the helpers:
 ```ts
 import { CodePointIndex, tokenSpans, sliceCodePoints } from '@breadbowl/embed';
 
-const idx = new CodePointIndex(text);       // build once per text
-idx.slice(hit.char_start, hit.char_end);    // the hit's chunk of your own copy of the document
-tokenSpans(text, tokens);                   // merged: [{ start, end, utf16Start, utf16End, text, positions, tokens }]
+const idx = new CodePointIndex(text);      // build once per text
+idx.slice(hit.char_start!, hit.char_end!); // the hit's chunk of your own copy of the document
+tokenSpans(text, tokens);                  // merged: [{ start, end, utf16Start, utf16End, text, positions, tokens }]
 ```
 
 ### Tokens, offsets and spans
@@ -200,9 +376,6 @@ with these merged spans**, never with per-token offsets. Per-token weights stay 
 `mergeOffsetRanges` applies the same rule to your own ranges. Stored chunks are different: with
 `overlap_tokens` they overlap by design, and the SDK never merges them.
 
-A stored chunk (`getDocument`) written by the pilot service has `char_start`/`char_end` set to
-`null`. Search hits always carry offsets.
-
 ## Explaining a score
 
 ```ts
@@ -210,17 +383,15 @@ import { tokenAttribution, explanationScores } from '@breadbowl/embed';
 
 const query = 'refund policy';
 const doc = 'Refunds accepted.';
-const res = await client.score({
-  query, documents: [{ doc_id: 'a', text: doc }], explain: true, return_attention: true, attention_heads: 'mean',
-});
+const res = await client.rerank({ query, documents: [doc], explain: true, include_attention: true, attention_heads: 'mean' });
 const r = res.results[0]!;
 const att = tokenAttribution(r.explanation!, {
-  query: res.query, document: r.document, scoring: res.scoring, queryText: query, documentText: doc,
+  query: res.query, document: r.encoding, scoring: res.scoring, queryText: query, documentText: doc,
 });
-att.total;                 // = r.score (explanation tensors are always float32)
-att.querySpans();          // merged, non-overlapping: [{ start, end, text, weight, positions }]
+att.total;        // = r.score (explanation tensors are always float32)
+att.querySpans(); // merged, non-overlapping: [{ start, end, text, weight, positions }]
 att.documentSpans();
-att.slotPairs;             // [16][16] share of the score per (query slot, document slot)
+att.slotPairs;    // [16][16] share of the score per (query slot, document slot)
 explanationScores(r.explanation!, res.scoring); // { routingScore, valueScore, score } recomputed
 ```
 
@@ -232,55 +403,57 @@ How it is computed:
    `softmax(slot_similarity / tau_k)` (`'routing'`), or by both (`'score'`, the default).
 3. Slot→token attention carries the shares to tokens. Each side sums to the score.
 
-Search returns only the query side, because document text is not stored. A search response
-carries its own `scoring`, `search_profile`, `top_k` and `candidate_k`, so you can pass
-`scoring: res.scoring` without fetching the index.
+Search can explain hits too (`include: ['explanation', 'attention']`); it gives only the query
+side, because an index keeps no document attention. Its scoring parameters are the index's
+`search_profile.scoring`.
 
 ## Counters
 
-Counters that grow without bound (`usage.input_tokens`, `requests`, ...) are decimal strings, so
-no precision is lost. Convert them with `parseCounter('50000000')` (a `bigint`), or with
-`parseCounters(summary.usage)` for every counter at once.
+Counters that grow without bound (`meters.input_tokens`, `meters.searches`, ...) are decimal
+strings, so no precision is lost. Convert them with `parseCounter('50000000')` (a `bigint`), or
+with `parseCounters(usage.meters)` for every counter at once.
 
 ## Errors
 
 Non-2xx responses throw `APIStatusError` subclasses. Each one carries `status`, `code`,
-`errorMessage`, `requestId`, `details`, `issues`, `retryAfter` and `headers`:
+`errorMessage`, `requestId`, `details`, `issues`, `retryAfter`, `headers` and `body`:
 
 - 400 `BadRequestError`
 - 401 `AuthenticationError` (`ApiKeyExpiredError`)
-- 403 `PermissionDeniedError` (`TenantSuspendedError`, `InsufficientScopeError`)
+- 403 `PermissionDeniedError` (`OrganizationSuspendedError`, `InsufficientScopeError`)
 - 404 `NotFoundError`
-- 409 `ConflictError` (`IndexNameConflictError`, `IndexNotReadyError`, `ModelRevisionUnavailableError`, `RepresentationUnavailableError`, `IdempotencyRequestInProgressError`)
+- 409 `ConflictError` (`IndexNameConflictError`, `ModelUnavailableError`, `OperationFinishedError`, `ApiKeyRevokedError`, `IdempotencyRequestInProgressError`)
+- 410 `GoneError` (`ModelRetiredError`)
 - 413 `PayloadTooLargeError`
 - 415 `UnsupportedMediaTypeError`
-- 422 `UnprocessableEntityError` (`RequestValidationError`, `InvalidCursorError`, `UnsupportedModelError`, `UnsupportedSearchProfileError`, `UnsupportedFilterError`, `AttentionLimitExceededError`, `DocumentLimitExceededError`, `ChunkLimitExceededError`, `IndexChunkLimitExceededError`, `IdempotencyKeyReusedError`)
-- 429 `RateLimitError` (`RateLimitExceededError`, `ConcurrencyLimitExceededError`, `UsageLimitExceededError`)
+- 422 `UnprocessableEntityError` (`RequestValidationError`, `InvalidCursorError`, `UnsupportedModelError`, `ModelDeprecatedError`, `UnsupportedByModelError`, `UnsupportedSearchProfileError`, `UnsupportedFilterError`, `AttentionLimitExceededError`, `RepresentationMismatchError`, `InvalidVectorsError`, `QuotaExceededError`, `ScopeNotGrantableError`, `IdempotencyKeyReusedError`)
+- 429 `RateLimitError` (`RateLimitExceededError`, `ConcurrencyLimitExceededError`, `QueueFullError`, `UsageLimitExceededError`)
 - 503 `ServiceUnavailableError`
 - other 5xx `InternalServerError`
 
 An unknown `code` maps to its status class. Failures without a response throw
 `APIConnectionError` or `APITimeoutError`. Aborting through your `signal` throws
-`APIUserAbortError`.
+`APIUserAbortError`. Operations add `OperationFailedError` and `OperationWaitTimeoutError`, and
+`ingest` adds `IngestError`. All of them extend `BreadBowlError`.
+
+```ts
+import { QuotaExceededError, RequestValidationError } from '@breadbowl/embed';
+
+try {
+  await client.indexes.documents.upsert('support-articles', documents);
+} catch (err) {
+  if (err instanceof QuotaExceededError) console.log(err.quota, err.limit, err.current, err.requested);
+  else if (err instanceof RequestValidationError) for (const i of err.issues) console.log(i.path, i.message);
+  else throw err;
+}
+```
 
 `details` has a fixed shape per code: the contract's `x-error-details`, generated as
-`ErrorDetailsByCode`.
-
-- `err.detailsFor('index_not_ready')?.status` is typed.
-- The specific classes have getters, for example:
-  - `IndexNotReadyError.indexStatus`
-  - `IndexNameConflictError.indexId`
-  - `InsufficientScopeError.requiredScope`
-  - `UnsupportedModelError.served`
-  - `AttentionLimitExceededError.requestedValues` and `.limit`
-  - `DocumentLimitExceededError.limit`, `.current` and `.newDocuments`
-  - `ChunkLimitExceededError.limit` and `.requested`
-  - `IndexChunkLimitExceededError.limit`, `.current`, `.requested` and `.replaced`
-  - `RepresentationUnavailableError.representation` and `.served`
-
-`RepresentationUnavailableError` means the pinned model revision is served with another
-representation, for example another compute dtype. It is never retried; rebuild the index if it
-persists.
+`ErrorDetailsByCode`. `err.detailsFor('quota_exceeded')?.limit` is typed, and the specific classes
+have getters, for example `InsufficientScopeError.requiredScope`, `IndexNameConflictError.indexId`,
+`ModelUnavailableError.reason`, `ModelRetiredError.replacement`,
+`RepresentationMismatchError.expected` and `.received`, `QueueFullError.pendingItems` and
+`UsageLimitExceededError.periodEnd`.
 
 ## Retries, idempotency, timeouts
 
@@ -288,45 +461,53 @@ Defaults:
 
 - `maxRetries: 2`
 - exponential backoff with jitter, from 0.5 s up to 8 s
-- `Retry-After` honoured up to `maxRetryWaitMs` (60 s)
-- `timeoutMs: 60000` per attempt
-- `upsertTimeoutMs: 180000` per attempt for upserts
+- `Retry-After` honoured up to `maxRetryWaitMs` (60 s); a longer one is thrown, not waited for
+- `timeoutMs: 60000` per attempt; a request with `wait: N` gets at least `N` seconds plus 15
 
 Every operation except the health probes is retried on:
 
-- 429, except `usage_limit_exceeded`
+- 429, except `usage_limit_exceeded` (the allowance resets next period)
 - 500, 502, 503 and 504
 - 409 `idempotency_request_in_progress`
-- 409 `index_not_ready` while `details.status` is `creating`
 - timeouts and network errors
 
-These follow the contract's guidance. Mutations reuse one `Idempotency-Key` (a UUID) for every
-attempt.
+Every write carries an `Idempotency-Key` (a UUID unless you pass your own) and reuses it on every
+retry, so a retried write is applied once. The read-only POSTs (`encode`, `rerank`, `tokenize`,
+`search`) carry none. The API keeps keys for 24 hours; reusing one with a different body fails
+with `IdempotencyKeyReusedError`.
 
-Only 2xx responses are billed, so a failed `encode`, `score` or `search` attempt is never billed
-twice. A request that succeeded on the server but timed out on the client is billed again when it
-is retried; pass `maxRetries: 0` if that matters to you.
-
-`usage_limit_exceeded` (the allowance resets next month) and an `index_not_ready` in `error`
-state are never retried.
-
-Per call: `client.usage.get({ signal, timeoutMs, maxRetries, headers })`. On mutations you can
-also pass your own key: `{ idempotencyKey }`.
+Per call: `client.usage.summary({ signal, timeoutMs, maxRetries, headers })`. Writes also take
+`{ idempotencyKey }`, and the calls that start an operation `{ wait }`.
 
 Every result has non-enumerable properties, so `JSON.stringify` leaves them out:
 
 - `requestId`
-- `meta`: `status`, `headers`, `idempotencyKey` and `idempotentReplayed`
+- `meta`: `status`, `headers`, `requestId`, `idempotencyKey`, `idempotentReplayed` and `retryAfter`
 
 Pass `fetch` to use a custom implementation (proxies, tests, instrumentation).
+
+## Browser use
+
+In a browser, send requests to your own server, which adds the key:
+
+```ts
+const client = new BreadBowl({ apiKey: null, baseURL: '/api/bb' }); // your proxy forwards /api/bb/v2/...
+```
+
+With `apiKey: null` no `Authorization` header is sent. The main entry point uses only web APIs
+(`fetch`, `AbortController`, `TextEncoder`, `atob`/`btoa`, and `crypto.subtle` and
+`Float16Array` when present), so it works with any bundler; `@breadbowl/embed/node` is the only
+part that needs Node. The client refuses an API key in a page unless
+`dangerouslyAllowBrowser: true`, and never reads `BREADBOWL_API_KEY` or `BREADBOWL_BASE_URL`
+there.
 
 ## Development
 
 The package has its own lockfile (`pnpm-lock.yaml`); use pnpm (the version is pinned in
 `packageManager`) and Node.js 22.12 or newer for the development tools (the published package
-itself runs on Node 18+). The OpenAPI contract is
-`../openapi/bb-embed.v1.yaml` (`sdks/openapi/` in the repository), shared with the Python SDK in
-`../python`. From this directory (`sdks/typescript`):
+itself runs on Node 18+). The OpenAPI contract is `../openapi/bb-embed.v2.yaml`
+(`sdks/openapi/` in the repository), shared with the Python SDK in `../python`. From this
+directory (`sdks/typescript`):
 
 ```bash
 pnpm install --frozen-lockfile
@@ -337,10 +518,13 @@ npm pack --dry-run      # what would be published: dist/, README.md, CHANGELOG.m
 ```
 
 `typecheck` checks `src/` against browser-only libraries, without Node types, so the library
-cannot use Node APIs by accident.
+cannot use Node APIs by accident (`src/node.ts`, the Node entry point, is checked separately).
 
 `test/contract.test.ts` validates every contract example and every SDK-built request against the
 spec with ajv, and asserts that the generated types and fixtures are current.
+`test/requests.test.ts` checks every operation's method, path, query and headers against the
+fixtures. `test/browser.test.ts` bundles the SDK for the browser and runs it with web globals
+only.
 
 The tests use a scripted mock `fetch`; the global `fetch` is replaced so that any real network
 request fails the test.
