@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "breadbowl"
-version = "0.1.0"
-description = "Python client for the BreadBowl Embed (bb-embed v1.3) HTTP API: encode, score, managed indexes and search, with the model's raw slot data."
+version = "0.2.0"
+description = "Python client and CLI for the BreadBowl Embed API v2: encode, rerank, managed indexes, bulk ingestion and search."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-keywords = ["breadbowl", "bb-embed", "embeddings", "retrieval", "search"]
+keywords = ["breadbowl", "bb-embed", "embeddings", "retrieval", "search", "rerank"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -23,7 +23,10 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.26,<1"]
+dependencies = ["httpx>=0.26,<1", "anyio>=3.6"]
+
+[project.scripts]
+breadbowl = "breadbowl._cli:main"
 
 [project.urls]
 Homepage = "https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python"
@@ -33,6 +36,8 @@ Changelog = "https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/pytho
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.21"]
+# The open-source model library, for EncodeResponse.to_embeddings() and precomputed vectors.
+embed = ["breadbowl-embed>=0.2"]
 dev = [
   "numpy>=1.21",
   "pytest>=7",
@@ -61,11 +66,14 @@ extend-exclude = ["src/breadbowl/_generated.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
-# typing.List/Optional are kept on purpose: the dataclass field parser evaluates annotations at
-# runtime, and PEP 604/585 spellings are not handled by it.
 # B905: zip() calls here pair sequences whose lengths are already checked.
-ignore = ["UP006", "UP007", "UP035", "UP045", "B905"]
+ignore = ["B905"]
 
 [tool.mypy]
 strict = true
 files = ["src/breadbowl"]
+
+[[tool.mypy.overrides]]
+# Optional dependencies, imported lazily.
+module = ["torch", "torch.*", "breadbowl_embed", "breadbowl_embed.*"]
+ignore_missing_imports = true
