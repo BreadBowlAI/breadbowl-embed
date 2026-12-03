@@ -1,0 +1,4790 @@
+openapi: 3.1.0
+info:
+  title: BreadBowl Embed API
+  version: 2.0.0
+  summary: Encoding, reranking and managed retrieval for the open BreadBowl Embed models.
+  description: |
+    The HTTP contract of the hosted `bb-embed` service, version 2. It is the single source of
+    truth for the public surface: server validation, the Python and TypeScript SDKs and the CLI
+    are generated from it.
+
+    The models are open source, so the API returns the models' own data (routing and value
+    slots, slot→token attention, tokens and score explanations), not only scores. Three
+    families of operations:
+
+    * **Inference** (`encode`, `rerank`, `tokenize`) works on text you send and stores nothing
+      but a usage event.
+    * **Indexes** store encoded documents and search them. Every write goes through an
+      **operation**: a durable job with per-document outcomes that you can wait for, follow,
+      page through and cancel.
+    * **Account** operations report your organization, usage and API keys, and let you manage
+      your own keys.
+
+    ## Authentication and scopes
+
+    Send `Authorization: Bearer <key>` on every `/v2/*` request. A key belongs to one
+    organization and holds scopes; each operation names the scope it needs:
+
+    | Scope | Operations |
+    | --- | --- |
+    | `encode` | `encode`, `tokenize` |
+    | `rerank` | `rerank` |
+    | `indexes:read` | `listIndexes`, `getIndex`, `listDocuments`, `getDocument`, `searchIndex`, `listOperations`, `getOperation`, `listOperationItems` |
+    | `indexes:write` | `createIndex`, `updateIndex`, `deleteIndex`, `upsertDocuments`, `putDocument`, `updateDocument`, `deleteDocument`, `deleteDocuments`, `cancelOperation` |
+    | `keys:manage` | `listApiKeys`, `createApiKey`, `getApiKey`, `updateApiKey`, `revokeApiKey`, `rotateApiKey` |
+    | none | `listModels`, `getModel`, `getOrganization`, `getUsage`, `getDailyUsage` |
+
+    A key can create or change keys only within its own scopes. `GET /healthz` and
+    `GET /readyz` need no key. Never put a key in a URL, a browser bundle or a log.
+
+    ## Request IDs and tracing
+
+    Every response, including errors and health probes, carries `x-request-id`. You may send
+    your own `x-request-id` (1–128 characters of `A-Za-z0-9._:-`); otherwise the server assigns
+    one. A W3C `traceparent` header is accepted and propagated. Quote the request id when
+    reporting a problem.
+
+    ## Errors
+
+    Every non-2xx response except `GET /readyz` uses one envelope:
+
+    ```json
+    {"error": {"code": "validation_error", "message": "Request validation failed", "issues": []}}
+    ```
+
+    `code` is stable and machine-readable; `message` is for people and may change. `issues`
+    appears only with `validation_error`; `details` has a fixed shape per code (see `Error`).
+    A client that meets an unknown `code` must handle it by its HTTP status.
+
+    | Status | Codes | Retry? |
+    | --- | --- | --- |
+    | 400 | `bad_request` | No |
+    | 401 | `authentication_failed`, `api_key_expired` | No |
+    | 403 | `organization_suspended`, `insufficient_scope` | No |
+    | 404 | `not_found` | No |
+    | 409 | `index_name_conflict`, `model_unavailable`, `operation_finished`, `api_key_revoked`, `idempotency_request_in_progress` | Only `idempotency_request_in_progress`, after `Retry-After` |
+    | 410 | `model_retired` | No |
+    | 413 | `payload_too_large` | No |
+    | 415 | `unsupported_media_type` | No |
+    | 422 | `validation_error`, `invalid_cursor`, `unsupported_model`, `model_deprecated`, `unsupported_by_model`, `unsupported_search_profile`, `unsupported_filter`, `attention_limit_exceeded`, `representation_mismatch`, `invalid_vectors`, `quota_exceeded`, `scope_not_grantable`, `idempotency_key_reused` | No |
+    | 429 | `rate_limit_exceeded`, `concurrency_limit_exceeded`, `queue_full` | Yes, after `Retry-After` (seconds) |
+    | 429 | `usage_limit_exceeded` | No: the monthly allowance is exhausted; `Retry-After` points to the next period |
+    | 500 | `internal_error` | Yes, bounded exponential backoff |
+    | 503 | `service_unavailable` | Yes, honor `Retry-After` when present |
+
+    Request bodies are validated strictly: unknown fields and options a model or index does not
+    support fail with 422 instead of being ignored. Unknown query parameters are ignored. Each
+    operation lists the codes it can return in `x-error-codes`.
+
+    ## Retries and idempotency
+
+    Retry 429 (except `usage_limit_exceeded`), 500, 502, 503, 504, timeouts and connection
+    failures with bounded exponential backoff, honoring `Retry-After`. Do not retry other 4xx.
+
+    Only requests that complete with a 2xx response are billed; a rejected or failed request
+    consumes no allowance. Every mutation accepts an optional `Idempotency-Key`, scoped to the
+    organization and the operation (method and path) and kept for 24 hours. A retry with the
+    same key and body (compared after RFC 8785 canonicalization) replays the stored response
+    with `Idempotent-Replayed: true` and is not billed again; for `upsertDocuments` and
+    `deleteDocuments` it returns the same operation instead of creating a second one. The same
+    key with another body fails with 422 `idempotency_key_reused`; a retry while the first
+    request runs fails with 409 `idempotency_request_in_progress`. The SDKs send a key on every
+    mutation automatically.
+
+    `encode`, `rerank`, `tokenize` and `searchIndex` store nothing; a retried call that
+    succeeds again is billed again.
+
+    ## Operations and `Prefer: wait`
+
+    `upsertDocuments`, `putDocument` and `deleteDocuments` create an **operation** and process
+    it in the background. Send `Prefer: wait=N` (N ≤ 60 seconds) to wait for it: if it finishes
+    in time the response is `200` with the finished operation and `Preference-Applied: wait=N`;
+    otherwise `202` with the operation as it stands, `Location: /v2/operations/{id}` and
+    `Retry-After`. Without `Prefer`, `upsertDocuments` and `deleteDocuments` answer `202` at
+    once and `putDocument` waits up to 30 seconds. A finished operation with at most 100 items
+    includes them inline (`items`); `listOperationItems` pages through any operation's items.
+
+    Each document reaches exactly one outcome: `upserted`, `unchanged` (same text, metadata and
+    representation as stored: nothing encoded, nothing billed), `deleted`, `not_found`, `failed`
+    (with a code and whether a retry can succeed) or `cancelled`. Documents are committed one at
+    a time; a document is searchable as soon as its item is `upserted`. Cancelling stops
+    pending items and never undoes committed ones.
+
+    ## Models
+
+    A model id (`breadbowl-embed-v1.3`) names exactly one set of weights and a fixed
+    representation. Aliases (`breadbowl-embed`) resolve to an id when a request is made; an
+    index always pins the resolved id and its representation. Lifecycle:
+
+    | `lifecycle` | New indexes | Existing indexes | `encode`, `rerank` |
+    | --- | --- | --- | --- |
+    | `preview` | yes | yes | yes |
+    | `active` | yes | yes | yes |
+    | `deprecated` | no (422 `model_deprecated`) | yes | yes |
+    | `retired` | no | list, get and delete only | no (410 `model_retired`) |
+
+    Responses about a deprecated model carry `Deprecation` and, when a date is set, `Sunset`
+    headers. Vectors of two representations are never comparable: moving an index to a new
+    model means re-encoding its documents.
+
+    ## Precomputed vectors
+
+    The open-source `breadbowl-embed` library computes the same representations as the service.
+    `searchIndex` accepts query vectors instead of text, and `upsertDocuments` accepts document
+    chunks as vectors, when the request's `representation_id` equals the index's. Shapes must
+    match the model's dimensions and routing slots must be L2-normalized (within 1e-2);
+    otherwise the request fails with 422 `representation_mismatch` or `invalid_vectors`. No
+    encoding is billed for vectors you computed.
+
+    ## Pagination
+
+    List operations take `limit` (1–100, default 20) and an opaque `cursor` and return
+    `{"data": [...], "has_more": bool, "next_cursor": string|null}`. A cursor is bound to its
+    list and filters; reusing it elsewhere fails with 422 `invalid_cursor`.
+
+    ## Numbers, tensors and offsets
+
+    Counters that grow without bound are decimal strings (`"50000000"`). Per-request
+    quantities and counts of stored resources are integers. Scores are float32 values written
+    as the shortest round-tripping decimal.
+
+    Examples marked `x-abbreviated: true` shorten tensor `data` for readability: their `data`
+    does not have `product(shape) × itemsize` bytes, so strict decoders must skip them. Every
+    other example is self-consistent.
+
+    Tensors are `{encoding, dtype, shape, axes, data}` in row-major order. `base64` (the
+    default) carries little-endian bytes of `dtype`; `float` carries nested arrays. `dtype`
+    defaults to `float16`, what an index stores. Explanation tensors are always `float32`.
+    Routing slots are L2-normalized; value slots are raw.
+
+    Token and chunk offsets are Unicode code points into the caller's text, end-exclusive.
+    Template and special tokens have `null` offsets.
+
+    ## Ordering
+
+    `rerank`: score descending, then request position. `searchIndex`: score descending, then
+    `doc_id` ascending (UTF-8 bytes), then `chunk_index`. Lists: a fixed key, then `id`.
+
+    ## Limits
+
+    Request limits are reported per model in `Model.limits`; organization limits (requests per
+    minute, concurrency, monthly tokens, stored chunks, indexes, pending items) in
+    `GET /v2/organization`. Authenticated responses carry `ratelimit-limit`,
+    `ratelimit-remaining` and `ratelimit-reset` (seconds) for the per-minute request window.
+
+    ## Data handling
+
+    Indexes store document identifiers, metadata, content hashes, offsets and slot vectors. With
+    `text_retention: none` (the default) text is processed and then discarded: it is kept,
+    encrypted, only in the ingestion queue until its document is processed. With
+    `text_retention: store` the document text is also stored, encrypted, and can be returned by
+    `getDocument` and `searchIndex`. Slot vectors are derived from your text; treat them like
+    the text. Do not submit regulated data.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://embed.breadbowl.ai
+    description: The hosted BreadBowl Embed service.
+  - url: '{scheme}://{host}'
+    description: A self-hosted deployment; it listens on port 8080 by default.
+    variables:
+      scheme:
+        default: http
+        enum: [http, https]
+      host:
+        default: localhost:8080
+security:
+  - bearerAuth: []
+tags:
+  - name: Health
+    description: Unauthenticated liveness and readiness probes.
+  - name: Models
+    description: Served models, their lifecycle, representation, capabilities and limits.
+  - name: Inference
+    description: Encode, rerank and tokenize text you send. Nothing is stored.
+  - name: Indexes
+    description: Managed indexes that pin a model, a representation and a search profile.
+  - name: Documents
+    description: Write, inspect and delete the documents of an index.
+  - name: Search
+    description: Query an index by text or by precomputed vectors.
+  - name: Operations
+    description: Durable background jobs that write to indexes.
+  - name: Account
+    description: Your organization, usage and API keys.
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: Liveness probe
+      description: Returns 200 while the API process runs. It checks no dependency.
+      security: []
+      responses:
+        '200':
+          description: The API process is alive.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HealthStatus'}
+              example: {ok: true}
+  /readyz:
+    get:
+      operationId: getReadiness
+      tags: [Health]
+      summary: Readiness probe
+      description: 'Returns 200 when the database and the vector store answer and the default model''s
+        deployment is ready. Each configured model is listed with whether it is ready; a model that is
+        not ready makes only its own operations fail. Returns 503 with the same body and `ok: false` otherwise.'
+      security: []
+      responses:
+        '200':
+          description: Ready to serve traffic.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadinessStatus'}
+              examples:
+                example: {$ref: '#/components/examples/ReadinessExample'}
+        '503':
+          description: Not ready.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadinessStatus'}
+  /v2/models:
+    get:
+      operationId: listModels
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Models]
+      summary: List models
+      description: |
+        Lists the models this deployment knows, including deprecated and retired ones (so the model of every existing index can be described). `ready` says whether a model is served right now.
+
+        Any valid key.
+      security:
+      - bearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: A page of models, default first, then by id.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ModelList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/models/{model}:
+    parameters:
+    - {$ref: '#/components/parameters/ModelName'}
+    get:
+      operationId: getModel
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended]
+        '404': [not_found]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Models]
+      summary: Get a model
+      description: |
+        Returns one model by id or alias: lifecycle, representation, dimensions, profiles, capabilities and limits.
+
+        Any valid key.
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: The model.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Model'}
+              examples:
+                example: {$ref: '#/components/examples/ModelExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/encode:
+    post:
+      operationId: encode
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '410': [model_retired]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, unsupported_model, unsupported_by_model, attention_limit_exceeded]
+        '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Inference]
+      summary: Encode texts
+      description: |
+        Encodes 1 to `limits.max_inputs_per_encode` queries or documents and returns routing slots, value slots, and on request slot→token attention and tokens. Texts longer than the model's token limit are truncated at the end and flagged; `encode` never chunks. Billed by `input_tokens`. Nothing is stored.
+
+        Required scope: `encode`.
+      security:
+      - bearerAuth: [encode]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EncodeRequest'}
+            examples:
+              example: {$ref: '#/components/examples/EncodeRequestExample'}
+      responses:
+        '200':
+          description: One entry per input, in request order.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EncodeResponse'}
+              examples:
+                example: {$ref: '#/components/examples/EncodeResponseExample'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /v2/rerank:
+    post:
+      operationId: rerank
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '410': [model_retired]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, unsupported_model, unsupported_by_model, attention_limit_exceeded]
+        '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Inference]
+      summary: Rerank documents
+      description: |
+        Scores 1 to `limits.max_documents_per_rerank` texts against one query with the model's exact pair score and returns them best first. `explain` adds the four tensors each score is computed from; `include_attention` adds slot→token attention for the query and every document. Billed by the `input_tokens` of the query and the documents. Nothing is stored.
+
+        Required scope: `rerank`.
+      security:
+      - bearerAuth: [rerank]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerankRequest'}
+            examples:
+              example: {$ref: '#/components/examples/RerankRequestExample'}
+      responses:
+        '200':
+          description: Results sorted by score, best first.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Deprecation: {$ref: '#/components/headers/Deprecation'}
+            Sunset: {$ref: '#/components/headers/Sunset'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RerankResponse'}
+              examples:
+                example: {$ref: '#/components/examples/RerankResponseExample'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /v2/tokenize:
+    post:
+      operationId: tokenize
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '410': [model_retired]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, unsupported_model, unsupported_by_model]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Inference]
+      summary: Tokenize texts
+      description: |
+        Tokenizes texts exactly as `encode` would, without running the model: token counts, truncation and, optionally, the tokens with their code-point offsets. Use it to estimate cost and to plan chunking. Not billed; rate limits apply.
+
+        Required scope: `encode`.
+      security:
+      - bearerAuth: [encode]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TokenizeRequest'}
+      responses:
+        '200':
+          description: One entry per input, in request order.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenizeResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /v2/indexes:
+    post:
+      operationId: createIndex
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '409': [idempotency_request_in_progress, index_name_conflict]
+        '410': [model_retired]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, unsupported_model, model_deprecated, unsupported_by_model,
+          unsupported_search_profile, quota_exceeded]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Indexes]
+      summary: Create an index
+      description: |
+        Creates an index and pins, for its whole life, the resolved model id, its representation, the search profile, the chunking settings and the text retention. `model` defaults to the default model; `search_profile` to the model's `default_search_profile`. Names are unique per organization among indexes that are not being deleted and may not start with `idx_`.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateIndexRequest'}
+            examples:
+              example: {$ref: '#/components/examples/CreateIndexRequestExample'}
+      responses:
+        '201':
+          description: The new index.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Index'}
+              examples:
+                example: {$ref: '#/components/examples/IndexExample'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '410': {$ref: '#/components/responses/Gone'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    get:
+      operationId: listIndexes
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Indexes]
+      summary: List indexes
+      description: |
+        Lists the organization's indexes, newest first. `name` filters by exact name.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      - {$ref: '#/components/parameters/IndexNameFilter'}
+      responses:
+        '200':
+          description: A page of indexes.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IndexList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/indexes/{index}:
+    parameters:
+    - {$ref: '#/components/parameters/IndexRef'}
+    get:
+      operationId: getIndex
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Indexes]
+      summary: Get an index
+      description: |
+        Returns an index by id or name, with its pins, statistics and whether its model is served.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      responses:
+        '200':
+          description: The index.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Index'}
+              examples:
+                example: {$ref: '#/components/examples/IndexExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    patch:
+      operationId: updateIndex
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress, index_name_conflict]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Indexes]
+      summary: Update an index
+      description: |
+        Changes an index's name, description or labels. The model, representation, search profile, chunking and text retention never change; create a new index for that.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateIndexRequest'}
+      responses:
+        '200':
+          description: The updated index.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Index'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: deleteIndex
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '422': [idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Indexes]
+      summary: Delete an index
+      description: |
+        Deletes an index. It disappears from lists and its name is free at once; its documents, vectors and pending operations are removed in the background.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      responses:
+        '200':
+          description: The index is deleted.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeleteIndexResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/indexes/{index}/documents:
+    parameters:
+    - {$ref: '#/components/parameters/IndexRef'}
+    post:
+      operationId: upsertDocuments
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress, model_unavailable]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, representation_mismatch, invalid_vectors, quota_exceeded]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded, usage_limit_exceeded, queue_full]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Documents]
+      summary: Upsert documents
+      description: |
+        Queues 1 to `limits.max_documents_per_batch` documents for upsert and returns the operation. `doc_id` is a document's identity within the index: sending it again replaces its chunks, vectors and metadata. Each document is chunked with the index's settings and encoded with its pinned model, unless it carries precomputed `chunks`. A document whose text, metadata and representation equal the stored version becomes `unchanged` and is not encoded or billed (set `force` to re-encode).
+
+        The request fails as a whole only when it is invalid, when the index's model is not served (409 `model_unavailable`), when precomputed vectors do not match the index (422), or when the organization has too many pending items (429 `queue_full`). Everything else is reported per document in the operation's items. Send `Prefer: wait=N` to wait for completion.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/Prefer'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpsertDocumentsRequest'}
+            examples:
+              example: {$ref: '#/components/examples/UpsertDocumentsRequestExample'}
+      responses:
+        '200':
+          description: 'The operation finished within `Prefer: wait`.'
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+              examples:
+                example: {$ref: '#/components/examples/OperationExample'}
+        '202':
+          description: The operation is queued or running.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Location: {$ref: '#/components/headers/OperationLocation'}
+            Retry-After: {$ref: '#/components/headers/RetryAfterPoll'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    get:
+      operationId: listDocuments
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Documents]
+      summary: List documents
+      description: |
+        Lists an index's documents by `doc_id` (UTF-8 byte order). `doc_id_prefix` restricts the list.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      - {$ref: '#/components/parameters/DocIdPrefix'}
+      responses:
+        '200':
+          description: A page of documents.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DocumentList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/indexes/{index}/documents/delete:
+    parameters:
+    - {$ref: '#/components/parameters/IndexRef'}
+    post:
+      operationId: deleteDocuments
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, unsupported_filter]
+        '429': [queue_full, rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Documents]
+      summary: Delete documents
+      description: |
+        Queues the deletion of documents listed by `doc_ids`, or of every document whose metadata matches `filter`, and returns the operation. Missing documents become `not_found` items. Not billed.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/Prefer'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DeleteDocumentsRequest'}
+      responses:
+        '200':
+          description: 'The operation finished within `Prefer: wait`.'
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '202':
+          description: The operation is queued or running.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Location: {$ref: '#/components/headers/OperationLocation'}
+            Retry-After: {$ref: '#/components/headers/RetryAfterPoll'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/indexes/{index}/documents/{doc_id}:
+    parameters:
+    - {$ref: '#/components/parameters/IndexRef'}
+    - {$ref: '#/components/parameters/DocId'}
+    put:
+      operationId: putDocument
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress, model_unavailable]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, representation_mismatch, invalid_vectors, quota_exceeded]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded, usage_limit_exceeded, queue_full]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Documents]
+      summary: Upsert one document
+      description: |
+        Upserts one document through a one-item operation and, without `Prefer`, waits up to 30 seconds for it. The response is the operation; its single item says what happened.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      - {$ref: '#/components/parameters/Prefer'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PutDocumentRequest'}
+      responses:
+        '200':
+          description: The operation finished.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '202':
+          description: The operation is still queued or running.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+            Location: {$ref: '#/components/headers/OperationLocation'}
+            Retry-After: {$ref: '#/components/headers/RetryAfterPoll'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+    get:
+      operationId: getDocument
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '422': [validation_error]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Documents]
+      summary: Get a document
+      description: |
+        Returns a stored document. `include` adds its chunks with offsets, its text (indexes with `text_retention: store`) and the chunks' stored vectors.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/DocumentInclude'}
+      - {$ref: '#/components/parameters/EncodingFormatQuery'}
+      - {$ref: '#/components/parameters/DtypeQuery'}
+      responses:
+        '200':
+          description: The document.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Document'}
+              examples:
+                example: {$ref: '#/components/examples/DocumentExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    patch:
+      operationId: updateDocument
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Documents]
+      summary: Update a document's metadata
+      description: |
+        Changes a document's metadata without re-encoding it: `mode: merge` (the default) sets the given keys and removes those in `remove`; `mode: replace` replaces all metadata. Takes effect for searches at once. Not billed.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateDocumentRequest'}
+      responses:
+        '200':
+          description: The updated document.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Document'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      operationId: deleteDocument
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '422': [idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Documents]
+      summary: Delete a document
+      description: |
+        Deletes one document and its vectors at once. Not billed.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      responses:
+        '200':
+          description: The document is deleted.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DeleteDocumentResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/indexes/{index}/search:
+    parameters:
+    - {$ref: '#/components/parameters/IndexRef'}
+    post:
+      operationId: searchIndex
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [model_unavailable]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, unsupported_filter, attention_limit_exceeded, representation_mismatch,
+          invalid_vectors]
+        '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+        '503': [service_unavailable]
+      tags: [Search]
+      summary: Search an index
+      description: |
+        Searches an index with a query text or with precomputed query vectors, using the index's pinned search profile (see `SearchProfile`). `filter` restricts the documents by metadata before candidates are generated. `group_by: document` returns the best chunk of each document. `include` selects what each result carries. Billed by the query's `input_tokens` (none for vectors).
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchRequest'}
+            examples:
+              example: {$ref: '#/components/examples/SearchRequestExample'}
+      responses:
+        '200':
+          description: Results, best first.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SearchResponse'}
+              examples:
+                example: {$ref: '#/components/examples/SearchResponseExample'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+        '503': {$ref: '#/components/responses/ServiceUnavailable'}
+  /v2/operations:
+    get:
+      operationId: listOperations
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Operations]
+      summary: List operations
+      description: |
+        Lists the organization's operations, newest first, optionally for one index or in one status.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      - {$ref: '#/components/parameters/OperationIndexFilter'}
+      - {$ref: '#/components/parameters/OperationStatusFilter'}
+      responses:
+        '200':
+          description: A page of operations.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OperationList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/operations/{operation_id}:
+    parameters:
+    - {$ref: '#/components/parameters/OperationId'}
+    get:
+      operationId: getOperation
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Operations]
+      summary: Get an operation
+      description: |
+        Returns an operation with its progress and outcome counts; finished operations of at most 100 items include them.
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/Prefer'}
+      responses:
+        '200':
+          description: 'The operation. With `Prefer: wait=N`, returned when it finishes or after N seconds.'
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Preference-Applied: {$ref: '#/components/headers/PreferenceApplied'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+              examples:
+                example: {$ref: '#/components/examples/OperationExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/operations/{operation_id}/items:
+    parameters:
+    - {$ref: '#/components/parameters/OperationId'}
+    get:
+      operationId: listOperationItems
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Operations]
+      summary: List an operation's items
+      description: |
+        Lists an operation's items in request order, optionally only those in one status (for example `failed`).
+
+        Required scope: `indexes:read`.
+      security:
+      - bearerAuth: ['indexes:read']
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      - {$ref: '#/components/parameters/ItemStatusFilter'}
+      responses:
+        '200':
+          description: A page of items.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/OperationItemList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/operations/{operation_id}/cancel:
+    parameters:
+    - {$ref: '#/components/parameters/OperationId'}
+    post:
+      operationId: cancelOperation
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress, operation_finished]
+        '422': [idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Operations]
+      summary: Cancel an operation
+      description: |
+        Stops an operation: items not yet started become `cancelled`; items being processed finish. Committed items are not undone. Cancelling a finished operation fails with 409 `operation_finished`.
+
+        Required scope: `indexes:write`.
+      security:
+      - bearerAuth: ['indexes:write']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      responses:
+        '200':
+          description: The operation, cancelling or cancelled.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/organization:
+    get:
+      operationId: getOrganization
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Get your organization
+      description: |
+        Returns the calling key's organization: plan, status and limits.
+
+        Any valid key.
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: The organization.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Organization'}
+              examples:
+                example: {$ref: '#/components/examples/OrganizationExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/usage:
+    get:
+      operationId: getUsage
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Get current usage
+      description: |
+        Returns the current billing period's metered usage, current storage, limits and remaining allowance.
+
+        Any valid key.
+      security:
+      - bearerAuth: []
+      responses:
+        '200':
+          description: Usage of the current period.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UsageSummary'}
+              examples:
+                example: {$ref: '#/components/examples/UsageSummaryExample'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/usage/daily:
+    get:
+      operationId: getDailyUsage
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended]
+        '422': [validation_error]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Get daily usage
+      description: |
+        Returns metered usage per UTC day between `start` and `end` (inclusive, at most 93 days), optionally grouped by model, operation or index. Storage meters come from a daily snapshot.
+
+        Any valid key.
+      security:
+      - bearerAuth: []
+      parameters:
+      - {$ref: '#/components/parameters/UsageStart'}
+      - {$ref: '#/components/parameters/UsageEnd'}
+      - {$ref: '#/components/parameters/UsageGroupBy'}
+      responses:
+        '200':
+          description: One row per day and group, oldest first.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DailyUsage'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/api-keys:
+    get:
+      operationId: listApiKeys
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '422': [validation_error, invalid_cursor]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: List API keys
+      description: |
+        Lists the organization's API keys, newest first. Secrets are never returned after creation.
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      parameters:
+      - {$ref: '#/components/parameters/Limit'}
+      - {$ref: '#/components/parameters/Cursor'}
+      - {$ref: '#/components/parameters/ApiKeyStatusFilter'}
+      responses:
+        '200':
+          description: A page of keys.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ApiKeyList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    post:
+      operationId: createApiKey
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '409': [idempotency_request_in_progress]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, scope_not_grantable, quota_exceeded]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Create an API key
+      description: |
+        Creates a key and returns its secret once. `scopes` defaults to the calling key's scopes and may not include a scope the calling key lacks (422 `scope_not_grantable`). A retry with the same `Idempotency-Key` returns 409 `idempotency_request_in_progress` while running and, once done, the key without its secret.
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateApiKeyRequest'}
+      responses:
+        '201':
+          description: The new key with its secret.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreatedApiKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/api-keys/{key_id}:
+    parameters:
+    - {$ref: '#/components/parameters/KeyId'}
+    get:
+      operationId: getApiKey
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Get an API key
+      description: |
+        Returns one key without its secret.
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      responses:
+        '200':
+          description: The key.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ApiKey'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    patch:
+      operationId: updateApiKey
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused, scope_not_grantable]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Update an API key
+      description: |
+        Changes a key's name, scopes (within the calling key's) or rate limits. Revoked keys accept only `name`.
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateApiKeyRequest'}
+      responses:
+        '200':
+          description: The updated key.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ApiKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/api-keys/{key_id}/revoke:
+    parameters:
+    - {$ref: '#/components/parameters/KeyId'}
+    post:
+      operationId: revokeApiKey
+      x-error-codes:
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress]
+        '422': [idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Revoke an API key
+      description: |
+        Revokes a key at once. Revoking a revoked key returns it unchanged. A key may revoke itself.
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      responses:
+        '200':
+          description: The revoked key.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ApiKey'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v2/api-keys/{key_id}/rotate:
+    parameters:
+    - {$ref: '#/components/parameters/KeyId'}
+    post:
+      operationId: rotateApiKey
+      x-error-codes:
+        '400': [bad_request]
+        '401': [authentication_failed, api_key_expired]
+        '403': [organization_suspended, insufficient_scope]
+        '404': [not_found]
+        '409': [idempotency_request_in_progress, api_key_revoked]
+        '413': [payload_too_large]
+        '415': [unsupported_media_type]
+        '422': [validation_error, idempotency_key_reused]
+        '429': [rate_limit_exceeded, concurrency_limit_exceeded]
+        '500': [internal_error]
+      tags: [Account]
+      summary: Rotate an API key
+      description: |
+        Creates a replacement key with the same name, scopes and limits and returns its secret once. The old key is revoked at once, or after `grace_period_seconds` (at most 7 days).
+
+        Required scope: `keys:manage`.
+      security:
+      - bearerAuth: ['keys:manage']
+      parameters:
+      - {$ref: '#/components/parameters/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RotateApiKeyRequest'}
+      responses:
+        '201':
+          description: The replacement key with its secret.
+          headers:
+            x-request-id: {$ref: '#/components/headers/RequestId'}
+            Idempotent-Replayed: {$ref: '#/components/headers/IdempotentReplayed'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreatedApiKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        Organization API key sent as `Authorization: Bearer <key>`. Operation security
+        requirements list the key scope they need (OpenAPI 3.1 roles for non-OAuth schemes).
+
+  headers:
+    RequestId:
+      description: Request identifier, the caller's `x-request-id` when valid. Present on every response.
+      required: true
+      schema:
+        type: string
+        examples: [req-7f3a9c2e41]
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+        examples: [12]
+    RetryAfterOptional:
+      description: Seconds to wait before retrying, when the server can estimate it.
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        examples: [5]
+    RetryAfterPoll:
+      description: Suggested seconds before polling the operation again.
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+        examples: [2]
+    IdempotentReplayed:
+      description: >-
+        `true` when this response replays an earlier request with the same `Idempotency-Key`.
+        Absent otherwise.
+      required: false
+      schema:
+        type: string
+        enum: ['true']
+    WwwAuthenticate:
+      description: RFC 6750 challenge.
+      required: true
+      schema:
+        type: string
+        examples: ['Bearer realm="bb-embed", error="invalid_token"']
+    OperationLocation:
+      description: Path of the operation to poll.
+      required: true
+      schema:
+        type: string
+        examples: [/v2/operations/op_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+    PreferenceApplied:
+      description: '`wait=N` when the server honored `Prefer: wait=N`.'
+      required: false
+      schema:
+        type: string
+        examples: [wait=30]
+    Deprecation:
+      description: >-
+        Present when the response concerns a deprecated model: the deprecation time as an RFC
+        9745 date (`@<unix seconds>`).
+      required: false
+      schema:
+        type: string
+        examples: ['@1798761600']
+    Sunset:
+      description: Present when a deprecated model has a retirement date (RFC 8594, an HTTP-date).
+      required: false
+      schema:
+        type: string
+        examples: [Thu, 01 Apr 2027 00:00:00 GMT]
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: >-
+        Client-generated key (a UUID is recommended) that makes a retried mutation safe. Scoped
+        to the organization and the operation; kept 24 hours.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '^[!-~]+$'
+        examples: [5f0c6b8e-2a3d-4c1e-9f7a-1b2c3d4e5f60]
+    Prefer:
+      name: Prefer
+      in: header
+      required: false
+      description: >-
+        `wait=N` (RFC 7240): wait up to N seconds (0–60) for the operation to finish before
+        answering. Other preferences are ignored.
+      schema:
+        type: string
+        maxLength: 256
+        examples: [wait=30]
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque `next_cursor` from the previous page. Omit for the first page.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 1024
+    IndexRef:
+      name: index
+      in: path
+      required: true
+      description: An index id (`idx_…`) or the index's name.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        examples: [support-articles]
+    IndexNameFilter:
+      name: name
+      in: query
+      required: false
+      description: Only the index with exactly this name.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    DocId:
+      name: doc_id
+      in: path
+      required: true
+      description: >-
+        The caller's document identifier, percent-encoded as a single path segment (a `/` in the
+        id is sent as `%2F`).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        examples: [doc-1]
+    DocIdPrefix:
+      name: doc_id_prefix
+      in: query
+      required: false
+      description: Only documents whose `doc_id` starts with this string.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+    DocumentInclude:
+      name: include
+      in: query
+      required: false
+      description: >-
+        Comma-separated parts to add: `chunks` (offsets and token counts), `text` (indexes with
+        `text_retention: store`; adds chunk texts too when `chunks` is requested), `vectors`
+        (stored slots of each chunk; implies `chunks`).
+      schema:
+        type: string
+        pattern: '^(chunks|text|vectors)(,(chunks|text|vectors))*$'
+        examples: ['chunks,text']
+    EncodingFormatQuery:
+      name: encoding_format
+      in: query
+      required: false
+      description: Tensor encoding of returned vectors.
+      schema:
+        $ref: '#/components/schemas/EncodingFormat'
+    DtypeQuery:
+      name: dtype
+      in: query
+      required: false
+      description: Element type of returned vectors.
+      schema:
+        $ref: '#/components/schemas/TensorDtype'
+    ModelName:
+      name: model
+      in: path
+      required: true
+      description: Model id (`breadbowl-embed-v1.3`) or alias (`breadbowl-embed`).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        examples: [breadbowl-embed-v1.3]
+    OperationId:
+      name: operation_id
+      in: path
+      required: true
+      description: Operation id (`op_…`).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        examples: [op_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+    OperationIndexFilter:
+      name: index
+      in: query
+      required: false
+      description: Only operations on this index (id or name).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    OperationStatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Only operations in this status.
+      schema:
+        $ref: '#/components/schemas/OperationStatus'
+    ItemStatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Only items in this status.
+      schema:
+        $ref: '#/components/schemas/OperationItemStatus'
+    KeyId:
+      name: key_id
+      in: path
+      required: true
+      description: API key id (`key_…`).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        examples: [key_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+    ApiKeyStatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Only keys in this status.
+      schema:
+        $ref: '#/components/schemas/ApiKeyStatus'
+    UsageStart:
+      name: start
+      in: query
+      required: true
+      description: First UTC day, `YYYY-MM-DD`.
+      schema:
+        type: string
+        format: date
+        examples: ['2026-12-01']
+    UsageEnd:
+      name: end
+      in: query
+      required: true
+      description: Last UTC day, inclusive; at most 93 days after `start`.
+      schema:
+        type: string
+        format: date
+        examples: ['2026-12-31']
+    UsageGroupBy:
+      name: group_by
+      in: query
+      required: false
+      description: Split each day by model, operation or index.
+      schema:
+        type: string
+        enum: [none, model, operation, index]
+        default: none
+
+  responses:
+    BadRequest:
+      description: '`bad_request`: the request could not be parsed (malformed JSON, invalid header encoding).'
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: bad_request
+              message: Body is not valid JSON
+    Unauthorized:
+      description: >-
+        `authentication_failed`: the key is missing, malformed, unknown or revoked.
+        `api_key_expired`: the key passed its `expires_at`.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+        WWW-Authenticate:
+          $ref: '#/components/headers/WwwAuthenticate'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: authentication_failed
+              message: Authentication failed
+    Forbidden:
+      description: >-
+        `organization_suspended`: the organization is suspended. `insufficient_scope`: the key
+        lacks the scope the operation requires (`details.required_scope`).
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: insufficient_scope
+              message: API key lacks scope indexes:write
+              details:
+                required_scope: indexes:write
+    NotFound:
+      description: >-
+        `not_found`: the resource (model, index, document, operation or key) does not exist. A
+        resource of another organization is reported as not found.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: not_found
+              message: index not found
+    Conflict:
+      description: |
+        * `index_name_conflict`: an index with this name exists (`details.index_id`).
+        * `model_unavailable`: the index's model or representation is not served by this
+          deployment (`details`). Not retryable; it resolves only if the model is served again.
+        * `operation_finished`: the operation already finished (`details.status`).
+        * `api_key_revoked`: the key is revoked and cannot be rotated.
+        * `idempotency_request_in_progress`: a request with this `Idempotency-Key` is still
+          running; retry after `Retry-After`.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfterOptional'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: index_name_conflict
+              message: An index named support-articles already exists
+              details:
+                index_id: idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+    Gone:
+      description: '`model_retired`: the model is retired (`details.replacement` names its successor, if any).'
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: model_retired
+              message: breadbowl-embed-v1.2 is retired; use breadbowl-embed-v1.3
+              details:
+                model: breadbowl-embed-v1.2
+                replacement: breadbowl-embed-v1.3
+    PayloadTooLarge:
+      description: '`payload_too_large`: the request body exceeds the limit for this operation.'
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: payload_too_large
+              message: Request body exceeds 33554432 bytes
+    UnsupportedMediaType:
+      description: '`unsupported_media_type`: the body is not `application/json`.'
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: unsupported_media_type
+              message: Content-Type must be application/json
+    UnprocessableEntity:
+      description: >-
+        The request is well-formed but not acceptable. `validation_error` lists `issues`; the
+        other codes carry `details` as described by `Error`.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: validation_error
+              message: Request validation failed
+              issues:
+                - path: [top_k]
+                  code: too_big
+                  message: must be <= 100
+    TooManyRequests:
+      description: >-
+        `rate_limit_exceeded` and `concurrency_limit_exceeded`: retry after `Retry-After`.
+        `queue_full`: too many pending operation items; retry after `Retry-After`.
+        `usage_limit_exceeded`: the period's allowance is exhausted; `Retry-After` points to the
+        next period.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: rate_limit_exceeded
+              message: Rate limit of 60 requests per minute exceeded
+    InternalError:
+      description: '`internal_error`: an unexpected failure. Retry with backoff and report the request id.'
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: internal_error
+              message: Internal error
+    ServiceUnavailable:
+      description: >-
+        `service_unavailable`: a dependency (a model worker, the database or the vector store) is
+        temporarily unavailable, or the server is shutting down.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+        Retry-After:
+          $ref: '#/components/headers/RetryAfterOptional'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: service_unavailable
+              message: Model breadbowl-embed-v1.3 is starting
+  schemas:
+    # ---------------------------------------------------------------- errors
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable code. Treat unknown codes by HTTP status.
+          examples: [validation_error]
+        message:
+          type: string
+          description: Human-readable explanation. Not stable; do not parse.
+        issues:
+          type: array
+          description: Present only with `validation_error`.
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+        details:
+          description: >-
+            Structured data for some codes; `x-error-details` maps each such code to its schema.
+            Codes not in the map carry no `details`.
+          anyOf:
+            - $ref: '#/components/schemas/InsufficientScopeDetails'
+            - $ref: '#/components/schemas/IndexNameConflictDetails'
+            - $ref: '#/components/schemas/ModelUnavailableDetails'
+            - $ref: '#/components/schemas/ModelRetiredDetails'
+            - $ref: '#/components/schemas/ModelDeprecatedDetails'
+            - $ref: '#/components/schemas/UnsupportedModelDetails'
+            - $ref: '#/components/schemas/UnsupportedByModelDetails'
+            - $ref: '#/components/schemas/UnsupportedSearchProfileDetails'
+            - $ref: '#/components/schemas/UnsupportedFilterDetails'
+            - $ref: '#/components/schemas/AttentionLimitDetails'
+            - $ref: '#/components/schemas/RepresentationMismatchDetails'
+            - $ref: '#/components/schemas/InvalidVectorsDetails'
+            - $ref: '#/components/schemas/QuotaExceededDetails'
+            - $ref: '#/components/schemas/ScopeNotGrantableDetails'
+            - $ref: '#/components/schemas/OperationFinishedDetails'
+            - $ref: '#/components/schemas/UsageLimitDetails'
+            - $ref: '#/components/schemas/QueueFullDetails'
+      x-error-details:
+        insufficient_scope: InsufficientScopeDetails
+        index_name_conflict: IndexNameConflictDetails
+        model_unavailable: ModelUnavailableDetails
+        model_retired: ModelRetiredDetails
+        model_deprecated: ModelDeprecatedDetails
+        unsupported_model: UnsupportedModelDetails
+        unsupported_by_model: UnsupportedByModelDetails
+        unsupported_search_profile: UnsupportedSearchProfileDetails
+        unsupported_filter: UnsupportedFilterDetails
+        attention_limit_exceeded: AttentionLimitDetails
+        representation_mismatch: RepresentationMismatchDetails
+        invalid_vectors: InvalidVectorsDetails
+        quota_exceeded: QuotaExceededDetails
+        scope_not_grantable: ScopeNotGrantableDetails
+        operation_finished: OperationFinishedDetails
+        usage_limit_exceeded: UsageLimitDetails
+        queue_full: QueueFullDetails
+    ValidationIssue:
+      type: object
+      required: [path, message]
+      properties:
+        path:
+          type: array
+          description: Location of the problem in the request.
+          items:
+            type: [string, integer]
+        code:
+          type: string
+          description: Machine-readable kind of problem, such as `too_big` or `duplicate`.
+        message:
+          type: string
+    InsufficientScopeDetails:
+      type: object
+      required: [required_scope]
+      properties:
+        required_scope:
+          $ref: '#/components/schemas/ApiKeyScope'
+    IndexNameConflictDetails:
+      type: object
+      required: [index_id]
+      properties:
+        index_id:
+          type: string
+          description: The existing index with that name.
+    ModelUnavailableDetails:
+      type: object
+      required: [model, representation_id, reason]
+      properties:
+        model:
+          type: string
+          description: The model the index pins.
+        representation_id:
+          type: string
+          description: The representation the index pins.
+        reason:
+          type: string
+          description: >-
+            `not_served`: no deployment serves the model. `representation_changed`: the model is
+            served with a different representation (for example another compute dtype).
+          enum: [not_served, representation_changed]
+    ModelRetiredDetails:
+      type: object
+      required: [model, replacement]
+      properties:
+        model:
+          type: string
+        replacement:
+          type: [string, 'null']
+    ModelDeprecatedDetails:
+      type: object
+      required: [model, sunset_at, replacement]
+      properties:
+        model:
+          type: string
+        sunset_at:
+          type: [string, 'null']
+          format: date-time
+        replacement:
+          type: [string, 'null']
+    UnsupportedModelDetails:
+      type: object
+      required: [model, available]
+      properties:
+        model:
+          type: string
+          description: The requested id or alias.
+        available:
+          type: array
+          description: Ids and aliases that are served.
+          items:
+            type: string
+    UnsupportedByModelDetails:
+      type: object
+      required: [model, feature]
+      properties:
+        model:
+          type: string
+        feature:
+          type: string
+          description: The unsupported operation or option, such as `explain` or `vector_queries`.
+    UnsupportedSearchProfileDetails:
+      type: object
+      required: [search_profile, available]
+      properties:
+        search_profile:
+          type: string
+        available:
+          type: array
+          items:
+            type: string
+    UnsupportedFilterDetails:
+      type: object
+      required: [path, reason]
+      properties:
+        path:
+          type: array
+          description: Location of the offending condition in `filter`.
+          items:
+            type: [string, integer]
+        reason:
+          type: string
+          examples: [field year is declared as number]
+    AttentionLimitDetails:
+      type: object
+      required: [limit, requested]
+      properties:
+        limit:
+          type: integer
+        requested:
+          type: integer
+    RepresentationMismatchDetails:
+      type: object
+      required: [expected, received]
+      properties:
+        expected:
+          type: string
+          description: The index's (or model's) representation id.
+        received:
+          type: string
+          description: The request's `representation_id`.
+    InvalidVectorsDetails:
+      type: object
+      required: [path, reason]
+      properties:
+        path:
+          type: array
+          items:
+            type: [string, integer]
+        reason:
+          type: string
+          examples: ['routing shape [16, 128] does not match [16, 256]']
+    QuotaExceededDetails:
+      type: object
+      required: [quota, limit, current]
+      properties:
+        quota:
+          type: string
+          enum: [indexes, stored_chunks, index_chunks, chunks_per_document, api_keys]
+        limit:
+          type: integer
+        current:
+          type: integer
+        requested:
+          type: integer
+    ScopeNotGrantableDetails:
+      type: object
+      required: [scopes]
+      properties:
+        scopes:
+          type: array
+          description: Requested scopes the calling key does not hold.
+          items:
+            $ref: '#/components/schemas/ApiKeyScope'
+    OperationFinishedDetails:
+      type: object
+      required: [status]
+      properties:
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+    UsageLimitDetails:
+      type: object
+      required: [limit, period_end]
+      properties:
+        limit:
+          $ref: '#/components/schemas/CounterString'
+        period_end:
+          type: string
+          format: date-time
+    QueueFullDetails:
+      type: object
+      required: [pending_items, limit]
+      properties:
+        pending_items:
+          type: integer
+        limit:
+          type: integer
+
+    # ---------------------------------------------------------------- health
+    HealthStatus:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+    ReadinessStatus:
+      type: object
+      required: [ok, models]
+      properties:
+        ok:
+          type: boolean
+        models:
+          type: array
+          description: Every configured model and whether its deployment is ready.
+          items:
+            type: object
+            required: [id, ready]
+            properties:
+              id:
+                type: string
+              ready:
+                type: boolean
+              revision:
+                type: string
+
+    # ---------------------------------------------------------------- models
+    ModelRef:
+      type: object
+      description: The model and representation that produced a response.
+      required: [id, revision, representation_id]
+      properties:
+        id:
+          type: string
+          examples: [breadbowl-embed-v1.3]
+        revision:
+          type: string
+          description: Commit of the model's Hugging Face repository.
+        representation_id:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+    ModelLifecycle:
+      type: string
+      enum: [preview, active, deprecated, retired]
+    Model:
+      type: object
+      required:
+        - id
+        - name
+        - kind
+        - revision
+        - aliases
+        - lifecycle
+        - deprecation
+        - default
+        - ready
+        - identity
+        - representation
+        - token_limits
+        - text_formats
+        - scoring_defaults
+        - default_search_profile
+        - search_profiles
+        - capabilities
+        - limits
+      properties:
+        id:
+          type: string
+          description: Immutable id. One id names exactly one revision; new weights get a new id.
+          examples: [breadbowl-embed-v1.3]
+        name:
+          type: string
+          examples: [BreadBowl Embed v1.3]
+        kind:
+          type: string
+          description: >-
+            What the model produces. `slot-embedding`: a fixed number of routing and value slots
+            per text. New kinds may appear; treat an unknown kind as unsupported.
+          examples: [slot-embedding]
+        revision:
+          type: string
+          description: Commit of the Hugging Face repository the weights were loaded from.
+        aliases:
+          type: array
+          description: Names that currently resolve to this id. Indexes pin the id, never an alias.
+          items:
+            type: string
+        lifecycle:
+          $ref: '#/components/schemas/ModelLifecycle'
+        deprecation:
+          description: Set when the model is deprecated or retired.
+          oneOf:
+            - $ref: '#/components/schemas/ModelDeprecation'
+            - type: 'null'
+        default:
+          type: boolean
+          description: Whether requests and new indexes that omit `model` use this model.
+        ready:
+          type: boolean
+          description: Whether a deployment serves this model right now.
+        identity:
+          $ref: '#/components/schemas/ModelIdentity'
+        representation:
+          $ref: '#/components/schemas/Representation'
+        token_limits:
+          $ref: '#/components/schemas/TokenLimits'
+        text_formats:
+          $ref: '#/components/schemas/TextFormats'
+        scoring_defaults:
+          $ref: '#/components/schemas/ScoringParameters'
+        default_search_profile:
+          type: string
+          description: Profile a new index gets when `search_profile` is omitted.
+        search_profiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchProfile'
+        capabilities:
+          $ref: '#/components/schemas/ModelCapabilities'
+        limits:
+          $ref: '#/components/schemas/ModelLimits'
+    ModelDeprecation:
+      type: object
+      required: [deprecated_at, sunset_at, replacement, message]
+      properties:
+        deprecated_at:
+          type: string
+          format: date-time
+        sunset_at:
+          type: [string, 'null']
+          format: date-time
+          description: When the model becomes `retired`, if scheduled.
+        replacement:
+          type: [string, 'null']
+          description: The model to move to.
+        message:
+          type: [string, 'null']
+    ModelIdentity:
+      type: object
+      required: [architecture, weights_sha256, huggingface, license]
+      properties:
+        architecture:
+          type: string
+          examples: [qkv-slot-encoder]
+        weights_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        huggingface:
+          type: object
+          required: [repo, revision, url]
+          properties:
+            repo:
+              type: string
+              examples: [dotproductx/breadbowl-embed-v1.3]
+            revision:
+              type: string
+            url:
+              type: string
+              format: uri
+        license:
+          type: string
+          description: SPDX identifier of the weights license.
+          examples: [Apache-2.0]
+    Representation:
+      type: object
+      description: |
+        Everything stored vectors depend on. Two vectors are comparable only if their
+        representation ids are equal. The open-source library computes the same id
+        (`breadbowl_embed.Representation`):
+
+        ```
+        id = "sha256:" + hex(sha256(canonical_json({
+          "format": "breadbowl_representation_v1",
+          "model_representation_id": <the library's BreadBowl.representation_id>,
+          "compute_dtype": compute_dtype,
+          "stored_dtype": stored_dtype,
+          "slot_schema_version": slot_schema_version,
+          "routing_normalization": routing_normalization,
+          "value_normalization": value_normalization,
+          "dimensions": dimensions
+        })))
+        ```
+
+        `canonical_json` sorts keys, uses no whitespace and escapes non-ASCII characters.
+        `model_representation_id` already covers the weights, the encoding configuration and
+        the compute dtype.
+      required:
+        - id
+        - compute_dtype
+        - stored_dtype
+        - slot_schema_version
+        - routing_normalization
+        - value_normalization
+        - dimensions
+      properties:
+        id:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        compute_dtype:
+          type: string
+          description: Dtype the model computes in (`bfloat16` on the hosted service).
+          examples: [bfloat16]
+        stored_dtype:
+          type: string
+          description: Dtype vectors are stored in.
+          examples: [float16]
+        slot_schema_version:
+          type: integer
+          minimum: 1
+        routing_normalization:
+          type: string
+          examples: [l2]
+        value_normalization:
+          type: string
+          examples: [none]
+        dimensions:
+          $ref: '#/components/schemas/ModelDimensions'
+    ModelDimensions:
+      type: object
+      required: [slots, routing_dim, value_dim, attention_heads]
+      properties:
+        slots:
+          type: integer
+          minimum: 1
+          examples: [16]
+        routing_dim:
+          type: integer
+          minimum: 1
+          examples: [256]
+        value_dim:
+          type: integer
+          minimum: 1
+          examples: [256]
+        attention_heads:
+          type: integer
+          minimum: 1
+          examples: [4]
+    TokenLimits:
+      type: object
+      required: [query_max_tokens, document_max_tokens]
+      properties:
+        query_max_tokens:
+          type: integer
+          minimum: 1
+          description: Includes the instruction template and special tokens.
+          examples: [128]
+        document_max_tokens:
+          type: integer
+          minimum: 1
+          examples: [384]
+    TextFormats:
+      type: object
+      required: [query_format, document_format, default_instruction, truncation_side]
+      properties:
+        query_format:
+          type: string
+          examples: ["{instruction}\nQuery: {query}"]
+        document_format:
+          type: string
+          examples: ['{text}']
+        default_instruction:
+          type: string
+          examples: [Retrieve relevant documents.]
+        truncation_side:
+          type: string
+          enum: [end]
+    ScoringParameters:
+      type: object
+      description: |
+        Exact pair scoring. With `S` the query×document routing-slot cosine matrix:
+        `routing_score = mean_i tau_k · (log Σ_j exp(S[i][j] / tau_k) − log n_document_slots)`;
+        `value_score = mean_i cos(q_value[i], Σ_j softmax_j(S[i][j] / tau_v) · d_value[j])`;
+        `score = routing_weight · routing_score + value_weight · value_score`.
+      required: [routing_aggregation, tau_k, tau_v, routing_weight, value_weight]
+      properties:
+        routing_aggregation:
+          type: string
+          examples: [logmeanexp]
+        tau_k:
+          type: number
+          exclusiveMinimum: 0
+          examples: [0.02]
+        tau_v:
+          type: number
+          exclusiveMinimum: 0
+          examples: [0.1]
+        routing_weight:
+          type: number
+          minimum: 0
+          examples: [0.75]
+        value_weight:
+          type: number
+          minimum: 0
+          examples: [0.25]
+    SearchProfile:
+      type: object
+      description: |
+        A named search pipeline. An index pins one profile for its whole life.
+
+        `routing_slot_hits`, the model's own pipeline:
+
+        1. Each query routing slot retrieves the `slot_hits` document routing slots of the index
+           (restricted by `filter`) with the highest cosine similarity.
+        2. Every chunk hit gets a shortlist score: the mean over query slots of that slot's best
+           hit in the chunk, a query slot without a hit counting −1.
+        3. The best `shortlist` chunks are rescored exactly with `routing_score` (R).
+        4. The best `candidate_k` of those by R also get `value_score` (V) and `score`.
+        5. The best `top_k` by `score` are returned (with `group_by: document`, the best chunk of
+           each of the best `top_k` documents among the `candidate_k`).
+
+        Step 1 is exhaustive for an index of up to `exhaustive_up_to_chunks` chunks, so results
+        equal the open-source library's `Index.search` on the same vectors. Larger indexes use
+        an approximate nearest-neighbour index for step 1. Steps 2 to 5 are always exact.
+      required:
+        - name
+        - description
+        - candidate_generation
+        - slot_hits
+        - shortlist
+        - default_candidate_k
+        - max_candidate_k
+        - exhaustive_up_to_chunks
+        - scoring
+        - tie_policy
+      properties:
+        name:
+          type: string
+          examples: [default]
+        description:
+          type: string
+        candidate_generation:
+          type: string
+          examples: [routing_slot_hits]
+        slot_hits:
+          type: integer
+          minimum: 1
+          examples: [512]
+        shortlist:
+          type: integer
+          minimum: 1
+          examples: [1024]
+        default_candidate_k:
+          type: integer
+          minimum: 1
+          examples: [100]
+        max_candidate_k:
+          type: integer
+          minimum: 1
+          examples: [500]
+        exhaustive_up_to_chunks:
+          type: [integer, 'null']
+          minimum: 0
+          description: Indexes with at most this many chunks are searched exhaustively; `null` means always.
+          examples: [100000]
+        scoring:
+          $ref: '#/components/schemas/ScoringParameters'
+        tie_policy:
+          type: string
+          enum: [score_desc_doc_id_asc_chunk_index_asc]
+    ModelCapabilities:
+      type: object
+      required:
+        - operations
+        - input_types
+        - encode_includes
+        - encoding_formats
+        - dtypes
+        - attention_heads
+        - explain
+        - vector_queries
+        - vector_upserts
+        - filter_operators
+        - group_by
+        - offset_unit
+      properties:
+        operations:
+          type: array
+          description: Operation families the model supports.
+          items:
+            type: string
+            enum: [encode, rerank, tokenize, index, search]
+        input_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/InputType'
+        encode_includes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EncodeInclude'
+        encoding_formats:
+          type: array
+          items:
+            $ref: '#/components/schemas/EncodingFormat'
+        dtypes:
+          type: array
+          items:
+            $ref: '#/components/schemas/TensorDtype'
+        attention_heads:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttentionHeads'
+        explain:
+          type: boolean
+        vector_queries:
+          type: boolean
+          description: '`searchIndex` accepts precomputed query vectors.'
+        vector_upserts:
+          type: boolean
+          description: '`upsertDocuments` accepts precomputed chunk vectors.'
+        filter_operators:
+          type: array
+          items:
+            $ref: '#/components/schemas/FilterOperator'
+        group_by:
+          type: array
+          items:
+            type: string
+            enum: [chunk, document]
+        offset_unit:
+          type: string
+          enum: [codepoint]
+    ModelLimits:
+      type: object
+      required:
+        - max_request_bytes
+        - max_batch_request_bytes
+        - max_inputs_per_encode
+        - max_inputs_per_tokenize
+        - max_documents_per_rerank
+        - max_documents_per_batch
+        - max_query_bytes
+        - max_inline_document_bytes
+        - max_document_bytes
+        - max_chunks_per_document
+        - max_instruction_bytes
+        - max_doc_id_length
+        - max_metadata_keys
+        - max_metadata_bytes
+        - max_filter_conditions
+        - max_top_k
+        - max_candidate_k
+        - max_attention_values_per_request
+        - max_chunks_per_index
+        - max_page_size
+        - max_wait_seconds
+      properties:
+        max_request_bytes:
+          type: integer
+          description: Body limit of every operation except `upsertDocuments`.
+          examples: [5242880]
+        max_batch_request_bytes:
+          type: integer
+          description: Body limit of `upsertDocuments`.
+          examples: [33554432]
+        max_inputs_per_encode:
+          type: integer
+          examples: [64]
+        max_inputs_per_tokenize:
+          type: integer
+          examples: [100]
+        max_documents_per_rerank:
+          type: integer
+          examples: [100]
+        max_documents_per_batch:
+          type: integer
+          description: Documents per `upsertDocuments` request and `doc_ids` per `deleteDocuments`.
+          examples: [1000]
+        max_query_bytes:
+          type: integer
+          examples: [8192]
+        max_inline_document_bytes:
+          type: integer
+          description: UTF-8 bytes of one text sent to `encode`, `rerank` or `tokenize`.
+          examples: [102400]
+        max_document_bytes:
+          type: integer
+          description: UTF-8 bytes of one document sent to an index.
+          examples: [1048576]
+        max_chunks_per_document:
+          type: integer
+          examples: [4096]
+        max_instruction_bytes:
+          type: integer
+          examples: [1024]
+        max_doc_id_length:
+          type: integer
+          examples: [255]
+        max_metadata_keys:
+          type: integer
+          examples: [64]
+        max_metadata_bytes:
+          type: integer
+          examples: [8192]
+        max_filter_conditions:
+          type: integer
+          examples: [64]
+        max_top_k:
+          type: integer
+          examples: [100]
+        max_candidate_k:
+          type: integer
+          examples: [500]
+        max_attention_values_per_request:
+          type: integer
+          examples: [1048576]
+        max_chunks_per_index:
+          type: [integer, 'null']
+          minimum: 1
+          description: Chunks one index may hold; `null` when the deployment sets no limit.
+          examples: [100000]
+        max_page_size:
+          type: integer
+          examples: [100]
+        max_wait_seconds:
+          type: integer
+          description: 'Largest N honored in `Prefer: wait=N`.'
+          examples: [60]
+    ModelList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Model'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+
+    # ---------------------------------------------------------------- shared
+    NextCursor:
+      type: [string, 'null']
+      description: Cursor for the next page; a string exactly when `has_more` is `true`.
+    CounterString:
+      type: string
+      description: Non-negative integer as a decimal string.
+      pattern: '^(0|[1-9][0-9]*)$'
+      examples: ['50000000']
+    InputType:
+      type: string
+      enum: [query, document]
+    EncodeInclude:
+      type: string
+      enum: [routing, value, attention, tokens]
+    EncodingFormat:
+      type: string
+      description: '`base64`: little-endian bytes of `dtype`, base64-encoded. `float`: nested JSON arrays.'
+      enum: [base64, float]
+      default: base64
+    TensorDtype:
+      type: string
+      description: Element type of returned slot and attention tensors. Explanation tensors are always `float32`.
+      enum: [float16, float32]
+      default: float16
+    AttentionHeads:
+      type: string
+      description: >-
+        `all`: one map per head, shape `[heads, slots, tokens]`. `mean`: the mean over heads,
+        shape `[1, slots, tokens]`.
+      enum: [all, mean]
+      default: all
+    Instruction:
+      type: string
+      description: Task instruction substituted into the model's `query_format`. Queries only.
+      minLength: 1
+      maxLength: 1024
+      examples: [Retrieve relevant documents.]
+    QueryText:
+      type: string
+      description: Query text, at most `limits.max_query_bytes` UTF-8 bytes.
+      minLength: 1
+      maxLength: 8192
+    InlineText:
+      type: string
+      description: A text for `encode`, `rerank` or `tokenize`, at most `limits.max_inline_document_bytes` UTF-8 bytes.
+      minLength: 1
+      maxLength: 102400
+    DocumentText:
+      type: string
+      description: A document for an index, at most `limits.max_document_bytes` UTF-8 bytes.
+      minLength: 1
+      maxLength: 1048576
+    DocId:
+      type: string
+      description: The caller's document identifier, unique within an index.
+      minLength: 1
+      maxLength: 255
+      examples: [doc-1]
+    MetadataKey:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,64}$'
+    MetadataValue:
+      type: [string, number, boolean]
+      description: A scalar. Strings are at most 1024 characters; numbers must be finite.
+      maxLength: 1024
+    Metadata:
+      type: object
+      description: >-
+        Flat key–value metadata. Keys are 1–64 characters of letters, digits, `_` and `-`. Values
+        are scalars. At most 64 keys and 8 KiB serialized.
+      maxProperties: 64
+      propertyNames:
+        $ref: '#/components/schemas/MetadataKey'
+      additionalProperties:
+        $ref: '#/components/schemas/MetadataValue'
+      examples:
+        - source: docs
+          year: 2026
+          public: true
+    MetadataSchema:
+      type: object
+      description: >-
+        Optional declared types of metadata fields. Declared fields are type-checked on upsert (a
+        mismatch fails that document with `metadata_invalid`), checked in filters and indexed for
+        fast filtering. Undeclared fields are stored and can still be filtered.
+      maxProperties: 64
+      propertyNames:
+        $ref: '#/components/schemas/MetadataKey'
+      additionalProperties:
+        type: string
+        enum: [string, number, boolean]
+    Labels:
+      type: object
+      description: Up to 16 string labels for your own bookkeeping.
+      maxProperties: 16
+      propertyNames:
+        $ref: '#/components/schemas/MetadataKey'
+      additionalProperties:
+        type: string
+        maxLength: 256
+    Usage:
+      type: object
+      description: >-
+        What this request consumed. `input_tokens` is billed. Requests rejected before encoding
+        consume nothing.
+      required: [input_tokens, latency_ms]
+      properties:
+        input_tokens:
+          type: integer
+          minimum: 0
+        documents:
+          type: integer
+          minimum: 0
+          description: Documents scored (`rerank`).
+        candidates:
+          type: integer
+          minimum: 0
+          description: Chunks rescored exactly (`searchIndex`).
+        latency_ms:
+          type: integer
+          minimum: 0
+
+    # ---------------------------------------------------------------- filters
+    FilterOperator:
+      type: string
+      enum: [eq, ne, in, nin, gt, gte, lt, lte, exists]
+    Filter:
+      description: |
+        A metadata filter: a condition, or `and`/`or`/`not` over filters (nesting depth at most 4,
+        at most `limits.max_filter_conditions` conditions in total).
+
+        * `eq`, `ne`: `value` is a scalar. Numbers compare by value, strings exactly.
+        * `in`, `nin`: `value` is an array of 1–100 scalars.
+        * `gt`, `gte`, `lt`, `lte`: `value` is a number.
+        * `exists`: `value` is a boolean; `true` matches documents that have the field.
+
+        A document without the field matches only `ne`, `nin` and `exists: false`.
+      oneOf:
+        - $ref: '#/components/schemas/FilterCondition'
+        - $ref: '#/components/schemas/FilterAnd'
+        - $ref: '#/components/schemas/FilterOr'
+        - $ref: '#/components/schemas/FilterNot'
+      examples:
+        - and:
+            - field: source
+              op: eq
+              value: docs
+            - field: year
+              op: gte
+              value: 2025
+    FilterCondition:
+      type: object
+      additionalProperties: false
+      required: [field, op, value]
+      properties:
+        field:
+          $ref: '#/components/schemas/MetadataKey'
+        op:
+          $ref: '#/components/schemas/FilterOperator'
+        value:
+          oneOf:
+            - $ref: '#/components/schemas/MetadataValue'
+            - type: array
+              minItems: 1
+              maxItems: 100
+              items:
+                $ref: '#/components/schemas/MetadataValue'
+    FilterAnd:
+      type: object
+      additionalProperties: false
+      required: [and]
+      properties:
+        and:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/Filter'
+    FilterOr:
+      type: object
+      additionalProperties: false
+      required: [or]
+      properties:
+        or:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/Filter'
+    FilterNot:
+      type: object
+      additionalProperties: false
+      required: [not]
+      properties:
+        not:
+          $ref: '#/components/schemas/Filter'
+
+    # ---------------------------------------------------------------- tensors
+    Tensor:
+      description: A dense tensor in row-major order. `axes` names each dimension of `shape`.
+      oneOf:
+        - $ref: '#/components/schemas/Base64Tensor'
+        - $ref: '#/components/schemas/FloatTensor'
+      discriminator:
+        propertyName: encoding
+        mapping:
+          base64: '#/components/schemas/Base64Tensor'
+          float: '#/components/schemas/FloatTensor'
+    Base64Tensor:
+      type: object
+      required: [encoding, dtype, shape, axes, byte_order, data]
+      properties:
+        encoding:
+          type: string
+          const: base64
+        dtype:
+          $ref: '#/components/schemas/TensorDtype'
+        shape:
+          $ref: '#/components/schemas/TensorShape'
+        axes:
+          $ref: '#/components/schemas/TensorAxes'
+        byte_order:
+          type: string
+          const: little
+        data:
+          type: string
+          description: Base64 (RFC 4648, padded) of `product(shape) × itemsize` bytes.
+          contentEncoding: base64
+          contentMediaType: application/octet-stream
+          pattern: '^[A-Za-z0-9+/]*={0,2}$'
+    FloatTensor:
+      type: object
+      required: [encoding, dtype, shape, axes, data]
+      properties:
+        encoding:
+          type: string
+          const: float
+        dtype:
+          $ref: '#/components/schemas/TensorDtype'
+        shape:
+          $ref: '#/components/schemas/TensorShape'
+        axes:
+          $ref: '#/components/schemas/TensorAxes'
+        data:
+          description: Nested arrays whose nesting depth and lengths match `shape`.
+          anyOf:
+            - $ref: '#/components/schemas/FloatArray1D'
+            - $ref: '#/components/schemas/FloatArray2D'
+            - $ref: '#/components/schemas/FloatArray3D'
+    TensorShape:
+      type: array
+      minItems: 1
+      maxItems: 3
+      items:
+        type: integer
+        minimum: 0
+      examples: [[16, 256]]
+    TensorAxes:
+      type: array
+      description: 'Axis names, one per `shape` entry: `slot`, `dim`, `head`, `token`, `query_slot`, `document_slot`.'
+      minItems: 1
+      maxItems: 3
+      items:
+        type: string
+        enum: [slot, dim, head, token, query_slot, document_slot]
+      examples: [[slot, dim]]
+    FloatArray1D:
+      type: array
+      items:
+        type: number
+    FloatArray2D:
+      type: array
+      items:
+        $ref: '#/components/schemas/FloatArray1D'
+    FloatArray3D:
+      type: array
+      items:
+        $ref: '#/components/schemas/FloatArray2D'
+    Float32Tensor:
+      description: A `Tensor` whose `dtype` is always `float32` (explanation tensors).
+      oneOf:
+        - allOf:
+            - $ref: '#/components/schemas/Base64Tensor'
+            - $ref: '#/components/schemas/Float32Dtype'
+        - allOf:
+            - $ref: '#/components/schemas/FloatTensor'
+            - $ref: '#/components/schemas/Float32Dtype'
+    Float32Dtype:
+      type: object
+      required: [dtype]
+      properties:
+        dtype:
+          type: string
+          const: float32
+    SlotVectors:
+      type: object
+      required: [routing, value]
+      properties:
+        routing:
+          $ref: '#/components/schemas/Tensor'
+        value:
+          $ref: '#/components/schemas/Tensor'
+    Token:
+      type: object
+      required: [id, text, segment, start, end]
+      properties:
+        id:
+          type: integer
+          minimum: 0
+        text:
+          type: string
+          description: >-
+            Display string; the concatenation of a text's token `text`s equals the decoded text.
+            A byte-level token ending inside a multi-byte character shows only what precedes it.
+        segment:
+          type: string
+          description: '`input`: from the caller''s text. `template`: from the instruction or format template. `special`: a special token.'
+          enum: [input, template, special]
+        start:
+          type: [integer, 'null']
+          minimum: 0
+          description: Start offset in code points into the caller's text; `null` unless `segment` is `input`.
+        end:
+          type: [integer, 'null']
+          minimum: 0
+          description: End offset (exclusive) in code points; `null` unless `segment` is `input`.
+    TextEncoding:
+      type: object
+      description: >-
+        How one text was encoded. `tokens` and `attention` appear only when requested;
+        `attention` has shape `[heads or 1, slots, token_count]` aligned with `tokens`.
+      required: [token_count, truncated]
+      properties:
+        token_count:
+          type: integer
+          minimum: 1
+          description: Encoded tokens, including template and special tokens.
+        truncated:
+          type: boolean
+          description: Whether the caller's text was cut to fit the token limit.
+        tokens:
+          type: array
+          items:
+            $ref: '#/components/schemas/Token'
+        attention:
+          $ref: '#/components/schemas/Tensor'
+    Explanation:
+      type: object
+      description: |
+        The data a pair score is computed from; `i` indexes query slots, `j` document slots.
+
+        * `slot_similarity[i][j]` = cos(query routing slot i, document routing slot j).
+        * `routing_contribution[i]` = tau_k · (log Σ_j exp(slot_similarity[i][j] / tau_k) −
+          log n_document_slots). `routing_score` is its mean.
+        * `value_attention[i][j]` = softmax_j(slot_similarity[i][j] / tau_v); rows sum to 1.
+        * `value_slot_cosine[i]` = cos(query value slot i, Σ_j value_attention[i][j] · document
+          value slot j). `value_score` is its mean.
+
+        All four tensors are `float32`.
+      required: [slot_similarity, routing_contribution, value_attention, value_slot_cosine]
+      properties:
+        slot_similarity:
+          $ref: '#/components/schemas/Float32Tensor'
+        routing_contribution:
+          $ref: '#/components/schemas/Float32Tensor'
+        value_attention:
+          $ref: '#/components/schemas/Float32Tensor'
+        value_slot_cosine:
+          $ref: '#/components/schemas/Float32Tensor'
+
+    # ---------------------------------------------------------------- inference
+    TextOrTexts:
+      oneOf:
+        - $ref: '#/components/schemas/InlineText'
+        - type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/InlineText'
+    EncodeRequest:
+      type: object
+      additionalProperties: false
+      required: [input, input_type]
+      properties:
+        model:
+          type: string
+          description: Model id or alias. Defaults to the default model.
+          examples: [breadbowl-embed-v1.3]
+        input:
+          description: One text or up to `limits.max_inputs_per_encode` texts.
+          $ref: '#/components/schemas/TextOrTexts'
+        input_type:
+          $ref: '#/components/schemas/InputType'
+        instruction:
+          $ref: '#/components/schemas/Instruction'
+        include:
+          type: array
+          description: Parts to return.
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/EncodeInclude'
+          default: [routing, value]
+        encoding_format:
+          $ref: '#/components/schemas/EncodingFormat'
+        dtype:
+          $ref: '#/components/schemas/TensorDtype'
+        attention_heads:
+          $ref: '#/components/schemas/AttentionHeads'
+    EncodeResponse:
+      type: object
+      required: [model, input_type, data, usage]
+      properties:
+        model:
+          $ref: '#/components/schemas/ModelRef'
+        input_type:
+          $ref: '#/components/schemas/InputType'
+        instruction:
+          type: string
+          description: The instruction used (queries only).
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/EncodedText'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    EncodedText:
+      allOf:
+        - $ref: '#/components/schemas/TextEncoding'
+        - type: object
+          required: [index]
+          properties:
+            index:
+              type: integer
+              minimum: 0
+              description: Position of the text in `input`.
+            routing:
+              description: Routing slots, shape `[slots, routing_dim]`, L2-normalized.
+              $ref: '#/components/schemas/Tensor'
+            value:
+              description: Value slots, shape `[slots, value_dim]`, raw.
+              $ref: '#/components/schemas/Tensor'
+    RerankDocument:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Your identifier, echoed in the result.
+        text:
+          $ref: '#/components/schemas/InlineText'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+    RerankRequest:
+      type: object
+      additionalProperties: false
+      required: [query, documents]
+      properties:
+        model:
+          type: string
+          description: Model id or alias. Defaults to the default model.
+        query:
+          $ref: '#/components/schemas/QueryText'
+        instruction:
+          $ref: '#/components/schemas/Instruction'
+        documents:
+          type: array
+          description: 1 to `limits.max_documents_per_rerank` texts or documents.
+          minItems: 1
+          maxItems: 100
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/InlineText'
+              - $ref: '#/components/schemas/RerankDocument'
+        top_n:
+          type: integer
+          minimum: 1
+          description: Return only the best `top_n` results. Defaults to all.
+        return_documents:
+          type: boolean
+          default: false
+          description: Echo each document's text and metadata in its result.
+        explain:
+          type: boolean
+          default: false
+          description: Add the four explanation tensors to every result.
+        include_attention:
+          type: boolean
+          default: false
+          description: Add slot→token attention and tokens for the query and every returned document.
+        attention_heads:
+          $ref: '#/components/schemas/AttentionHeads'
+        encoding_format:
+          $ref: '#/components/schemas/EncodingFormat'
+        dtype:
+          $ref: '#/components/schemas/TensorDtype'
+    RerankResponse:
+      type: object
+      required: [model, scoring, query, results, usage]
+      properties:
+        model:
+          $ref: '#/components/schemas/ModelRef'
+        scoring:
+          $ref: '#/components/schemas/ScoringParameters'
+        query:
+          $ref: '#/components/schemas/TextEncoding'
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/RerankResult'
+        usage:
+          $ref: '#/components/schemas/Usage'
+    RerankResult:
+      type: object
+      required: [index, id, score, routing_score, value_score, encoding]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Position of the document in the request.
+        id:
+          type: [string, 'null']
+          description: The document's `id`, if it had one.
+        score:
+          type: number
+        routing_score:
+          type: number
+        value_score:
+          type: number
+        encoding:
+          $ref: '#/components/schemas/TextEncoding'
+        document:
+          type: object
+          description: Present with `return_documents`.
+          required: [text]
+          properties:
+            text:
+              type: string
+            metadata:
+              $ref: '#/components/schemas/Metadata'
+        explanation:
+          $ref: '#/components/schemas/Explanation'
+    TokenizeRequest:
+      type: object
+      additionalProperties: false
+      required: [input, input_type]
+      properties:
+        model:
+          type: string
+          description: Model id or alias. Defaults to the default model.
+        input:
+          description: One text or up to `limits.max_inputs_per_tokenize` texts.
+          $ref: '#/components/schemas/TextOrTexts'
+        input_type:
+          $ref: '#/components/schemas/InputType'
+        instruction:
+          $ref: '#/components/schemas/Instruction'
+        include_tokens:
+          type: boolean
+          default: false
+    TokenizeResponse:
+      type: object
+      required: [model, data]
+      properties:
+        model:
+          $ref: '#/components/schemas/ModelRef'
+        data:
+          type: array
+          items:
+            type: object
+            required: [index, token_count, truncated, untruncated_token_count]
+            properties:
+              index:
+                type: integer
+                minimum: 0
+              token_count:
+                type: integer
+                minimum: 0
+                description: Tokens the model would encode, after truncation.
+              truncated:
+                type: boolean
+              untruncated_token_count:
+                type: integer
+                minimum: 0
+                description: Tokens before truncation, useful to plan chunking.
+              tokens:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Token'
+
+    # ---------------------------------------------------------------- indexes
+    IndexName:
+      type: string
+      description: 1–128 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; not starting with `idx_`.
+      pattern: '^(?!idx_)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+      examples: [support-articles]
+    ChunkingConfig:
+      type: object
+      additionalProperties: false
+      description: >-
+        Token-window chunking. `max_tokens` may not exceed the model's `document_max_tokens`
+        (its default); `overlap_tokens` must be less than `max_tokens`.
+      properties:
+        strategy:
+          type: string
+          enum: [token_window]
+          default: token_window
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 8192
+        overlap_tokens:
+          type: integer
+          minimum: 0
+          default: 64
+        minimum_chunk_tokens:
+          type: integer
+          minimum: 0
+          default: 32
+    ResolvedChunkingConfig:
+      type: object
+      required: [strategy, max_tokens, overlap_tokens, minimum_chunk_tokens]
+      properties:
+        strategy:
+          type: string
+          enum: [token_window]
+        max_tokens:
+          type: integer
+        overlap_tokens:
+          type: integer
+        minimum_chunk_tokens:
+          type: integer
+    TextRetention:
+      type: string
+      description: '`none`: text is discarded after encoding. `store`: text is stored encrypted and can be returned.'
+      enum: [none, store]
+      default: none
+    CreateIndexRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          $ref: '#/components/schemas/IndexName'
+        description:
+          type: string
+          maxLength: 1024
+        labels:
+          $ref: '#/components/schemas/Labels'
+        model:
+          type: string
+          description: Model id or alias; the index pins the resolved id. Defaults to the default model.
+        search_profile:
+          type: string
+          description: A profile of the model. Defaults to the model's `default_search_profile`.
+        chunking:
+          $ref: '#/components/schemas/ChunkingConfig'
+        metadata_schema:
+          $ref: '#/components/schemas/MetadataSchema'
+        text_retention:
+          $ref: '#/components/schemas/TextRetention'
+    UpdateIndexRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          $ref: '#/components/schemas/IndexName'
+        description:
+          type: string
+          maxLength: 1024
+        labels:
+          $ref: '#/components/schemas/Labels'
+    IndexStats:
+      type: object
+      required: [document_count, chunk_count, vector_bytes, text_bytes, pending_items]
+      properties:
+        document_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        vector_bytes:
+          type: integer
+          minimum: 0
+          description: Bytes of stored slot vectors.
+        text_bytes:
+          type: integer
+          minimum: 0
+          description: 'Bytes of stored text (`text_retention: store`).'
+        pending_items:
+          type: integer
+          minimum: 0
+          description: Operation items not yet processed.
+    Index:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - labels
+        - model
+        - model_status
+        - representation
+        - search_profile
+        - chunking
+        - metadata_schema
+        - text_retention
+        - stats
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          examples: [idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+        name:
+          $ref: '#/components/schemas/IndexName'
+        description:
+          type: string
+        labels:
+          $ref: '#/components/schemas/Labels'
+        model:
+          $ref: '#/components/schemas/ModelRef'
+        model_status:
+          type: string
+          description: >-
+            `served`: writes and searches work. `deprecated`: they work, but the model will be
+            retired. `unavailable`: the pinned model or representation is not served; writes and
+            searches fail with 409. `retired`: the model is retired; the index is read-only
+            metadata.
+          enum: [served, deprecated, unavailable, retired]
+        representation:
+          $ref: '#/components/schemas/Representation'
+        search_profile:
+          $ref: '#/components/schemas/SearchProfile'
+        chunking:
+          $ref: '#/components/schemas/ResolvedChunkingConfig'
+        metadata_schema:
+          $ref: '#/components/schemas/MetadataSchema'
+        text_retention:
+          $ref: '#/components/schemas/TextRetention'
+        stats:
+          $ref: '#/components/schemas/IndexStats'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    IndexList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Index'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    DeleteIndexResponse:
+      type: object
+      required: [id, name, deleted]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        deleted:
+          type: boolean
+          const: true
+
+    # ---------------------------------------------------------------- documents
+    PrecomputedChunk:
+      type: object
+      additionalProperties: false
+      description: >-
+        One chunk encoded by the caller with the open-source library in the index's
+        representation. Routing shape `[slots, routing_dim]` (L2-normalized rows), value shape
+        `[slots, value_dim]`.
+      required: [routing, value]
+      properties:
+        routing:
+          $ref: '#/components/schemas/Tensor'
+        value:
+          $ref: '#/components/schemas/Tensor'
+        char_start:
+          type: integer
+          minimum: 0
+          description: Code-point offset of the chunk in the document's `text`, when you send it.
+        char_end:
+          type: integer
+          minimum: 0
+        token_count:
+          type: integer
+          minimum: 0
+          description: Tokens the chunk covers, for bookkeeping. Not billed.
+    DocumentInput:
+      type: object
+      additionalProperties: false
+      description: >-
+        A document to upsert: `text` to be chunked and encoded, or `chunks` you encoded yourself
+        (with `text` optionally, for stored text and offsets).
+      required: [doc_id]
+      anyOf:
+        - required: [text]
+        - required: [chunks]
+      properties:
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        text:
+          $ref: '#/components/schemas/DocumentText'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        chunks:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            $ref: '#/components/schemas/PrecomputedChunk'
+    UpsertDocumentsRequest:
+      type: object
+      additionalProperties: false
+      required: [documents]
+      properties:
+        documents:
+          type: array
+          description: 1 to `limits.max_documents_per_batch` documents with unique `doc_id`s.
+          minItems: 1
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/DocumentInput'
+        representation_id:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: Required when any document carries `chunks`; must equal the index's.
+        force:
+          type: boolean
+          default: false
+          description: Re-encode documents even when they are unchanged.
+    PutDocumentRequest:
+      type: object
+      additionalProperties: false
+      anyOf:
+        - required: [text]
+        - required: [chunks]
+      properties:
+        text:
+          $ref: '#/components/schemas/DocumentText'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        chunks:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            $ref: '#/components/schemas/PrecomputedChunk'
+        representation_id:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        force:
+          type: boolean
+          default: false
+    UpdateDocumentRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        remove:
+          type: array
+          description: 'Keys to remove (`mode: merge` only).'
+          maxItems: 64
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MetadataKey'
+        mode:
+          type: string
+          enum: [merge, replace]
+          default: merge
+    DeleteDocumentsRequest:
+      type: object
+      additionalProperties: false
+      oneOf:
+        - required: [doc_ids]
+        - required: [filter]
+      properties:
+        doc_ids:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/DocId'
+        filter:
+          $ref: '#/components/schemas/Filter'
+    StoredChunk:
+      type: object
+      required: [chunk_index, char_start, char_end, token_count]
+      properties:
+        chunk_index:
+          type: integer
+          minimum: 0
+        char_start:
+          type: [integer, 'null']
+          minimum: 0
+          description: Code-point offset into the document text; `null` for vectors sent without offsets.
+        char_end:
+          type: [integer, 'null']
+          minimum: 0
+        token_count:
+          type: integer
+          minimum: 0
+        text:
+          type: string
+          description: The chunk's text (`include=chunks,text` on indexes that store text).
+        routing:
+          $ref: '#/components/schemas/Tensor'
+        value:
+          $ref: '#/components/schemas/Tensor'
+    Document:
+      type: object
+      required: [doc_id, index_id, metadata, content_hash, token_count, chunk_count, representation_id, created_at, updated_at]
+      properties:
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        index_id:
+          type: string
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        content_hash:
+          type: string
+          description: SHA-256 of the document text (or of the vectors, for documents sent as vectors).
+          pattern: '^sha256:[0-9a-f]{64}$'
+        token_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        representation_id:
+          type: string
+        text:
+          type: string
+          description: Present with `include=text` on indexes that store text.
+        chunks:
+          type: array
+          items:
+            $ref: '#/components/schemas/StoredChunk'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    DocumentSummary:
+      type: object
+      required: [doc_id, metadata, content_hash, token_count, chunk_count, updated_at]
+      properties:
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        content_hash:
+          type: string
+        token_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        updated_at:
+          type: string
+          format: date-time
+    DocumentList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentSummary'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    DeleteDocumentResponse:
+      type: object
+      required: [doc_id, deleted, chunk_count]
+      properties:
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        deleted:
+          type: boolean
+          const: true
+        chunk_count:
+          type: integer
+          minimum: 0
+          description: Chunks removed.
+
+    # ---------------------------------------------------------------- operations
+    OperationType:
+      type: string
+      enum: [documents.upsert, documents.delete]
+    OperationStatus:
+      type: string
+      description: >-
+        `queued` and `running` are not final. `completed`: every item reached an outcome (some
+        may be `failed`). `failed`: the operation could not run (`error`), for example because
+        its index was deleted. `cancelled`: cancelled before every item was processed.
+      enum: [queued, running, completed, failed, cancelled]
+    OperationItemStatus:
+      type: string
+      enum: [pending, running, upserted, unchanged, deleted, not_found, failed, cancelled]
+    ItemError:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code:
+          type: string
+          description: >-
+            `encoding_failed`, `storage_failed` (retryable); `metadata_invalid`,
+            `document_empty`, `quota_exceeded`, `invalid_vectors`, `index_deleted` (not
+            retryable). New codes may appear.
+          examples: [metadata_invalid]
+        message:
+          type: string
+        retryable:
+          type: boolean
+          description: Whether sending the same document again can succeed.
+    OperationItem:
+      type: object
+      required: [position, doc_id, status, attempts, chunk_count, input_tokens, error, updated_at]
+      properties:
+        position:
+          type: integer
+          minimum: 0
+          description: Position of the document in the request.
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        status:
+          $ref: '#/components/schemas/OperationItemStatus'
+        attempts:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: [integer, 'null']
+          minimum: 0
+          description: Chunks written (`upserted`) or removed (`deleted`).
+        input_tokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: Tokens encoded and billed for this document.
+        error:
+          oneOf:
+            - $ref: '#/components/schemas/ItemError'
+            - type: 'null'
+        updated_at:
+          type: string
+          format: date-time
+    OperationCounts:
+      type: object
+      required: [total, pending, upserted, unchanged, deleted, not_found, failed, cancelled]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        pending:
+          type: integer
+          minimum: 0
+          description: Items not yet in a final status (`pending` or `running`).
+        upserted:
+          type: integer
+          minimum: 0
+        unchanged:
+          type: integer
+          minimum: 0
+        deleted:
+          type: integer
+          minimum: 0
+        not_found:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        cancelled:
+          type: integer
+          minimum: 0
+    Operation:
+      type: object
+      required: [id, type, status, index_id, counts, usage, error, cancel_requested, created_at, started_at, finished_at]
+      properties:
+        id:
+          type: string
+          examples: [op_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+        type:
+          $ref: '#/components/schemas/OperationType'
+        status:
+          $ref: '#/components/schemas/OperationStatus'
+        index_id:
+          type: string
+        counts:
+          $ref: '#/components/schemas/OperationCounts'
+        usage:
+          type: object
+          required: [input_tokens, chunks_written]
+          properties:
+            input_tokens:
+              type: integer
+              minimum: 0
+            chunks_written:
+              type: integer
+              minimum: 0
+        error:
+          description: Why a `failed` operation could not run.
+          oneOf:
+            - type: object
+              required: [code, message]
+              properties:
+                code:
+                  type: string
+                message:
+                  type: string
+            - type: 'null'
+        cancel_requested:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: [string, 'null']
+          format: date-time
+        finished_at:
+          type: [string, 'null']
+          format: date-time
+        items:
+          type: array
+          description: All items, in request order, when the operation is finished and has at most 100 items.
+          items:
+            $ref: '#/components/schemas/OperationItem'
+    OperationList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Operation'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    OperationItemList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/OperationItem'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+
+    # ---------------------------------------------------------------- search
+    QueryVectors:
+      type: object
+      additionalProperties: false
+      description: A query encoded by the caller with the open-source library in the index's representation.
+      required: [routing, value, representation_id]
+      properties:
+        routing:
+          $ref: '#/components/schemas/Tensor'
+        value:
+          $ref: '#/components/schemas/Tensor'
+        representation_id:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+    SearchInclude:
+      type: string
+      description: >-
+        `metadata`: document metadata. `text`: the chunk's text (indexes that store text).
+        `explanation`: the four explanation tensors. `vectors`: the chunk's stored slots.
+        `attention`: query tokens and attention (text queries only).
+      enum: [metadata, text, explanation, vectors, attention]
+    SearchRequest:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          description: A query text, or query vectors.
+          oneOf:
+            - $ref: '#/components/schemas/QueryText'
+            - $ref: '#/components/schemas/QueryVectors'
+        instruction:
+          $ref: '#/components/schemas/Instruction'
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 10
+        candidate_k:
+          type: integer
+          minimum: 1
+          description: Chunks given the full score; defaults to the profile's `default_candidate_k`, at most its `max_candidate_k`.
+        filter:
+          $ref: '#/components/schemas/Filter'
+        group_by:
+          type: string
+          enum: [chunk, document]
+          default: chunk
+        include:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/SearchInclude'
+          default: [metadata]
+        attention_heads:
+          $ref: '#/components/schemas/AttentionHeads'
+        encoding_format:
+          $ref: '#/components/schemas/EncodingFormat'
+        dtype:
+          $ref: '#/components/schemas/TensorDtype'
+    SearchResult:
+      type: object
+      required: [doc_id, chunk_index, score, routing_score, value_score, char_start, char_end]
+      properties:
+        doc_id:
+          $ref: '#/components/schemas/DocId'
+        chunk_index:
+          type: integer
+          minimum: 0
+        score:
+          type: number
+        routing_score:
+          type: number
+        value_score:
+          type: number
+        char_start:
+          type: [integer, 'null']
+          minimum: 0
+        char_end:
+          type: [integer, 'null']
+          minimum: 0
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        text:
+          type: string
+        explanation:
+          $ref: '#/components/schemas/Explanation'
+        vectors:
+          $ref: '#/components/schemas/SlotVectors'
+    SearchResponse:
+      type: object
+      required: [index_id, model, search_profile, results, usage]
+      properties:
+        index_id:
+          type: string
+        model:
+          $ref: '#/components/schemas/ModelRef'
+        search_profile:
+          type: string
+        query:
+          description: 'Present with `include: [attention]` for text queries.'
+          $ref: '#/components/schemas/TextEncoding'
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResult'
+        usage:
+          $ref: '#/components/schemas/Usage'
+
+    # ---------------------------------------------------------------- account
+    OrganizationLimits:
+      type: object
+      required: [requests_per_minute, max_concurrent_requests, monthly_input_tokens, max_stored_chunks, max_indexes, max_pending_items]
+      properties:
+        requests_per_minute:
+          type: integer
+          minimum: 1
+        max_concurrent_requests:
+          type: integer
+          minimum: 1
+        monthly_input_tokens:
+          description: Billed input tokens per calendar month (UTC); `null` for no cap.
+          oneOf:
+            - $ref: '#/components/schemas/CounterString'
+            - type: 'null'
+        max_stored_chunks:
+          type: [integer, 'null']
+          minimum: 0
+        max_indexes:
+          type: [integer, 'null']
+          minimum: 0
+        max_pending_items:
+          type: integer
+          minimum: 0
+    Organization:
+      type: object
+      required: [id, name, status, plan, limits, created_at]
+      properties:
+        id:
+          type: string
+          examples: [org_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+        name:
+          type: string
+        status:
+          type: string
+          enum: [active, suspended]
+        plan:
+          type: string
+          examples: [developer]
+        limits:
+          $ref: '#/components/schemas/OrganizationLimits'
+        created_at:
+          type: string
+          format: date-time
+    UsageMeters:
+      type: object
+      required: [input_tokens, encode_requests, rerank_requests, rerank_documents, searches, documents_upserted, chunks_upserted]
+      properties:
+        input_tokens:
+          $ref: '#/components/schemas/CounterString'
+        encode_requests:
+          $ref: '#/components/schemas/CounterString'
+        rerank_requests:
+          $ref: '#/components/schemas/CounterString'
+        rerank_documents:
+          $ref: '#/components/schemas/CounterString'
+        searches:
+          $ref: '#/components/schemas/CounterString'
+        documents_upserted:
+          $ref: '#/components/schemas/CounterString'
+        chunks_upserted:
+          $ref: '#/components/schemas/CounterString'
+    StorageTotals:
+      type: object
+      required: [indexes, documents, chunks, vector_bytes, text_bytes]
+      properties:
+        indexes:
+          type: integer
+          minimum: 0
+        documents:
+          type: integer
+          minimum: 0
+        chunks:
+          type: integer
+          minimum: 0
+        vector_bytes:
+          type: integer
+          minimum: 0
+        text_bytes:
+          type: integer
+          minimum: 0
+    UsageSummary:
+      type: object
+      required: [organization_id, period, meters, storage, limits, remaining]
+      properties:
+        organization_id:
+          type: string
+        period:
+          type: object
+          required: [start, end]
+          properties:
+            start:
+              type: string
+              format: date-time
+            end:
+              type: string
+              format: date-time
+        meters:
+          $ref: '#/components/schemas/UsageMeters'
+        storage:
+          $ref: '#/components/schemas/StorageTotals'
+        limits:
+          $ref: '#/components/schemas/OrganizationLimits'
+        remaining:
+          type: object
+          required: [input_tokens]
+          properties:
+            input_tokens:
+              description: Allowance left this period; `null` for no cap.
+              oneOf:
+                - $ref: '#/components/schemas/CounterString'
+                - type: 'null'
+    DailyUsageRow:
+      type: object
+      required: [date, group, meters, stored_chunks, stored_text_bytes]
+      properties:
+        date:
+          type: string
+          format: date
+        group:
+          description: The group of this row (`group_by` other than `none`).
+          oneOf:
+            - type: object
+              properties:
+                model:
+                  type: [string, 'null']
+                operation:
+                  type: string
+                index_id:
+                  type: [string, 'null']
+            - type: 'null'
+        meters:
+          $ref: '#/components/schemas/UsageMeters'
+        stored_chunks:
+          type: [integer, 'null']
+          minimum: 0
+          description: Chunks stored at the day's snapshot; `null` when grouping by model or operation, or before the first snapshot.
+        stored_text_bytes:
+          type: [integer, 'null']
+          minimum: 0
+    DailyUsage:
+      type: object
+      required: [start, end, group_by, data]
+      properties:
+        start:
+          type: string
+          format: date
+        end:
+          type: string
+          format: date
+        group_by:
+          type: string
+          enum: [none, model, operation, index]
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/DailyUsageRow'
+    ApiKeyScope:
+      type: string
+      enum: [encode, rerank, 'indexes:read', 'indexes:write', 'keys:manage']
+    ApiKeyStatus:
+      type: string
+      enum: [active, revoked, expired]
+    ApiKeyRateLimits:
+      type: object
+      additionalProperties: false
+      description: Per-key limits, stricter than the organization's; `null` uses the organization's.
+      properties:
+        requests_per_minute:
+          type: [integer, 'null']
+          minimum: 1
+        max_concurrent_requests:
+          type: [integer, 'null']
+          minimum: 1
+    ApiKey:
+      type: object
+      required: [id, name, prefix, scopes, status, rate_limits, expires_at, revoked_at, revokes_at, last_used_at, created_at]
+      properties:
+        id:
+          type: string
+          examples: [key_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6]
+        name:
+          type: string
+        prefix:
+          type: string
+          description: The first characters of the secret, to recognise it.
+          examples: [bb_live_Xk2]
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKeyScope'
+        status:
+          $ref: '#/components/schemas/ApiKeyStatus'
+        rate_limits:
+          $ref: '#/components/schemas/ApiKeyRateLimits'
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+        revokes_at:
+          type: [string, 'null']
+          format: date-time
+          description: When a rotated key stops working (grace period).
+        last_used_at:
+          type: [string, 'null']
+          format: date-time
+          description: Updated at most once a minute.
+        created_at:
+          type: string
+          format: date-time
+    CreatedApiKey:
+      allOf:
+        - $ref: '#/components/schemas/ApiKey'
+        - type: object
+          required: [secret]
+          properties:
+            secret:
+              type: string
+              description: The key. Shown only in this response.
+    ApiKeyList:
+      type: object
+      required: [data, has_more, next_cursor]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKey'
+        has_more:
+          type: boolean
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    CreateApiKeyRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ApiKeyScope'
+        expires_at:
+          type: string
+          format: date-time
+        rate_limits:
+          $ref: '#/components/schemas/ApiKeyRateLimits'
+    UpdateApiKeyRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ApiKeyScope'
+        rate_limits:
+          $ref: '#/components/schemas/ApiKeyRateLimits'
+    RotateApiKeyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        grace_period_seconds:
+          type: integer
+          minimum: 0
+          maximum: 604800
+          default: 0
+
+  examples:
+    ReadinessExample:
+      value:
+        ok: true
+        models:
+          - id: breadbowl-embed-v1.3
+            ready: true
+            revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+    ModelExample:
+      value:
+        id: breadbowl-embed-v1.3
+        name: BreadBowl Embed v1.3
+        kind: slot-embedding
+        revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+        aliases: [breadbowl-embed]
+        lifecycle: active
+        deprecation: null
+        default: true
+        ready: true
+        identity:
+          architecture: qkv-slot-encoder
+          weights_sha256: 72b9fec2d7c3e1a0b4f6e8d2c1a3b5e7f9d1c3b5a7e9f1d3c5b7a9e1f3d5c7b9
+          huggingface:
+            repo: dotproductx/breadbowl-embed-v1.3
+            revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+            url: https://huggingface.co/dotproductx/breadbowl-embed-v1.3/tree/f8a0f79c999b7b7ac112f9f46438971742547efd
+          license: Apache-2.0
+        representation:
+          id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+          compute_dtype: bfloat16
+          stored_dtype: float16
+          slot_schema_version: 1
+          routing_normalization: l2
+          value_normalization: none
+          dimensions:
+            slots: 16
+            routing_dim: 256
+            value_dim: 256
+            attention_heads: 4
+        token_limits:
+          query_max_tokens: 128
+          document_max_tokens: 384
+        text_formats:
+          query_format: "{instruction}\nQuery: {query}"
+          document_format: '{text}'
+          default_instruction: Retrieve relevant documents.
+          truncation_side: end
+        scoring_defaults:
+          routing_aggregation: logmeanexp
+          tau_k: 0.02
+          tau_v: 0.1
+          routing_weight: 0.75
+          value_weight: 0.25
+        default_search_profile: default
+        search_profiles:
+          - name: default
+            description: Model pipeline with 512 slot hits per query slot and a 1,024-chunk shortlist.
+            candidate_generation: routing_slot_hits
+            slot_hits: 512
+            shortlist: 1024
+            default_candidate_k: 100
+            max_candidate_k: 500
+            exhaustive_up_to_chunks: 100000
+            scoring:
+              routing_aggregation: logmeanexp
+              tau_k: 0.02
+              tau_v: 0.1
+              routing_weight: 0.75
+              value_weight: 0.25
+            tie_policy: score_desc_doc_id_asc_chunk_index_asc
+        capabilities:
+          operations: [encode, rerank, tokenize, index, search]
+          input_types: [query, document]
+          encode_includes: [routing, value, attention, tokens]
+          encoding_formats: [base64, float]
+          dtypes: [float16, float32]
+          attention_heads: [all, mean]
+          explain: true
+          vector_queries: true
+          vector_upserts: true
+          filter_operators: [eq, ne, in, nin, gt, gte, lt, lte, exists]
+          group_by: [chunk, document]
+          offset_unit: codepoint
+        limits:
+          max_request_bytes: 5242880
+          max_batch_request_bytes: 33554432
+          max_inputs_per_encode: 64
+          max_inputs_per_tokenize: 100
+          max_documents_per_rerank: 100
+          max_documents_per_batch: 1000
+          max_query_bytes: 8192
+          max_inline_document_bytes: 102400
+          max_document_bytes: 1048576
+          max_chunks_per_document: 4096
+          max_instruction_bytes: 1024
+          max_doc_id_length: 255
+          max_metadata_keys: 64
+          max_metadata_bytes: 8192
+          max_filter_conditions: 64
+          max_top_k: 100
+          max_candidate_k: 500
+          max_attention_values_per_request: 1048576
+          max_chunks_per_index: 100000
+          max_page_size: 100
+          max_wait_seconds: 60
+    EncodeRequestExample:
+      value:
+        model: breadbowl-embed
+        input: ['How do I rotate an API key?']
+        input_type: query
+        include: [routing, value]
+    EncodeResponseExample:
+      summary: A query with routing and value slots (tensor data abbreviated)
+      x-abbreviated: true
+      value:
+        model:
+          id: breadbowl-embed-v1.3
+          revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+          representation_id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+        input_type: query
+        instruction: Retrieve relevant documents.
+        data:
+          - index: 0
+            token_count: 14
+            truncated: false
+            routing:
+              encoding: base64
+              dtype: float16
+              shape: [16, 256]
+              axes: [slot, dim]
+              byte_order: little
+              data: AAA8AAA8
+            value:
+              encoding: base64
+              dtype: float16
+              shape: [16, 256]
+              axes: [slot, dim]
+              byte_order: little
+              data: AAA8AAA8
+        usage:
+          input_tokens: 14
+          latency_ms: 61
+    RerankRequestExample:
+      value:
+        query: How do I rotate an API key?
+        documents:
+          - Keys can be rotated from the dashboard. Rotation revokes the old key.
+          - id: refunds
+            text: Refunds are available within 30 days of purchase.
+        top_n: 2
+    RerankResponseExample:
+      value:
+        model:
+          id: breadbowl-embed-v1.3
+          revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+          representation_id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+        scoring:
+          routing_aggregation: logmeanexp
+          tau_k: 0.02
+          tau_v: 0.1
+          routing_weight: 0.75
+          value_weight: 0.25
+        query:
+          token_count: 14
+          truncated: false
+        results:
+          - index: 0
+            id: null
+            score: 0.71234
+            routing_score: 0.80112
+            value_score: 0.44602
+            encoding:
+              token_count: 15
+              truncated: false
+          - index: 1
+            id: refunds
+            score: 0.21877
+            routing_score: 0.25035
+            value_score: 0.12403
+            encoding:
+              token_count: 11
+              truncated: false
+        usage:
+          input_tokens: 40
+          documents: 2
+          latency_ms: 1210
+    CreateIndexRequestExample:
+      value:
+        name: support-articles
+        description: Help-center articles
+        model: breadbowl-embed
+        metadata_schema:
+          source: string
+          year: number
+        text_retention: store
+    IndexExample:
+      value:
+        id: idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        name: support-articles
+        description: Help-center articles
+        labels: {}
+        model:
+          id: breadbowl-embed-v1.3
+          revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+          representation_id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+        model_status: served
+        representation:
+          id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+          compute_dtype: bfloat16
+          stored_dtype: float16
+          slot_schema_version: 1
+          routing_normalization: l2
+          value_normalization: none
+          dimensions:
+            slots: 16
+            routing_dim: 256
+            value_dim: 256
+            attention_heads: 4
+        search_profile:
+          name: default
+          description: Model pipeline with 512 slot hits per query slot and a 1,024-chunk shortlist.
+          candidate_generation: routing_slot_hits
+          slot_hits: 512
+          shortlist: 1024
+          default_candidate_k: 100
+          max_candidate_k: 500
+          exhaustive_up_to_chunks: 100000
+          scoring:
+            routing_aggregation: logmeanexp
+            tau_k: 0.02
+            tau_v: 0.1
+            routing_weight: 0.75
+            value_weight: 0.25
+          tie_policy: score_desc_doc_id_asc_chunk_index_asc
+        chunking:
+          strategy: token_window
+          max_tokens: 384
+          overlap_tokens: 64
+          minimum_chunk_tokens: 32
+        metadata_schema:
+          source: string
+          year: number
+        text_retention: store
+        stats:
+          document_count: 1200
+          chunk_count: 3456
+          vector_bytes: 56623104
+          text_bytes: 4194304
+          pending_items: 0
+        created_at: '2026-12-03T10:00:00Z'
+        updated_at: '2026-12-03T10:00:00Z'
+    UpsertDocumentsRequestExample:
+      value:
+        documents:
+          - doc_id: doc-1
+            text: Keys can be rotated from the dashboard. Rotation revokes the old key.
+            metadata:
+              source: docs
+              year: 2026
+          - doc_id: doc-2
+            text: Refunds are available within 30 days of purchase.
+    OperationExample:
+      value:
+        id: op_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        type: documents.upsert
+        status: completed
+        index_id: idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        counts:
+          total: 2
+          pending: 0
+          upserted: 1
+          unchanged: 0
+          deleted: 0
+          not_found: 0
+          failed: 1
+          cancelled: 0
+        usage:
+          input_tokens: 15
+          chunks_written: 1
+        error: null
+        cancel_requested: false
+        created_at: '2026-12-03T10:00:00Z'
+        started_at: '2026-12-03T10:00:00.120Z'
+        finished_at: '2026-12-03T10:00:01.410Z'
+        items:
+          - position: 0
+            doc_id: doc-1
+            status: upserted
+            attempts: 1
+            chunk_count: 1
+            input_tokens: 15
+            error: null
+            updated_at: '2026-12-03T10:00:01.410Z'
+          - position: 1
+            doc_id: doc-2
+            status: failed
+            attempts: 1
+            chunk_count: null
+            input_tokens: null
+            error:
+              code: metadata_invalid
+              message: 'metadata.year: expected number'
+              retryable: false
+            updated_at: '2026-12-03T10:00:00.300Z'
+    DocumentExample:
+      value:
+        doc_id: doc-1
+        index_id: idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        metadata:
+          source: docs
+          year: 2026
+        content_hash: sha256:9f2c1a0b3d5e7f9a1c3e5f7a9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d
+        token_count: 15
+        chunk_count: 1
+        representation_id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+        text: Keys can be rotated from the dashboard. Rotation revokes the old key.
+        chunks:
+          - chunk_index: 0
+            char_start: 0
+            char_end: 70
+            token_count: 15
+            text: Keys can be rotated from the dashboard. Rotation revokes the old key.
+        created_at: '2026-12-03T10:00:01Z'
+        updated_at: '2026-12-03T10:00:01Z'
+    SearchRequestExample:
+      value:
+        query: how to rotate keys
+        top_k: 5
+        filter:
+          and:
+            - field: source
+              op: eq
+              value: docs
+            - field: year
+              op: gte
+              value: 2025
+        group_by: document
+        include: [metadata, text]
+    SearchResponseExample:
+      value:
+        index_id: idx_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        model:
+          id: breadbowl-embed-v1.3
+          revision: f8a0f79c999b7b7ac112f9f46438971742547efd
+          representation_id: sha256:3c1f0a7e9b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e
+        search_profile: default
+        results:
+          - doc_id: doc-1
+            chunk_index: 0
+            score: 0.68812
+            routing_score: 0.77104
+            value_score: 0.43936
+            char_start: 0
+            char_end: 70
+            metadata:
+              source: docs
+              year: 2026
+            text: Keys can be rotated from the dashboard. Rotation revokes the old key.
+        usage:
+          input_tokens: 12
+          candidates: 1
+          latency_ms: 84
+    OrganizationExample:
+      value:
+        id: org_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        name: Acme Research
+        status: active
+        plan: developer
+        limits:
+          requests_per_minute: 600
+          max_concurrent_requests: 8
+          monthly_input_tokens: '50000000'
+          max_stored_chunks: 1000000
+          max_indexes: 50
+          max_pending_items: 100000
+        created_at: '2026-12-01T09:00:00Z'
+    UsageSummaryExample:
+      value:
+        organization_id: org_01JDZ3K6Q8R9S0T1V2W3X4Y5Z6
+        period:
+          start: '2026-12-01T00:00:00Z'
+          end: '2027-01-01T00:00:00Z'
+        meters:
+          input_tokens: '1250000'
+          encode_requests: '310'
+          rerank_requests: '42'
+          rerank_documents: '1890'
+          searches: '5120'
+          documents_upserted: '1200'
+          chunks_upserted: '3456'
+        storage:
+          indexes: 2
+          documents: 1200
+          chunks: 3456
+          vector_bytes: 56623104
+          text_bytes: 4194304
+        limits:
+          requests_per_minute: 600
+          max_concurrent_requests: 8
+          monthly_input_tokens: '50000000'
+          max_stored_chunks: 1000000
+          max_indexes: 50
+          max_pending_items: 100000
+        remaining:
+          input_tokens: '48750000'

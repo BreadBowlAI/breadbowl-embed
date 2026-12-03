@@ -1,0 +1,107 @@
+{
+  "$comment": "Conformance cases for representation ids (bb-embed v2 Representation.id). Shared by the breadbowl-embed library, the SDKs and the hosted service; every implementation must reproduce `canonical_json` and `id` from `fields` exactly. model_representation_id of the real cases is the library's BreadBowl.representation_id = sha256(canonical_json({model: release_id, compute_dtype})) for release b1f90b86d0bd3931a5c09193c43a460d05717b3702c6868ffa835b4154a27088.",
+  "version": 1,
+  "release_id": "b1f90b86d0bd3931a5c09193c43a460d05717b3702c6868ffa835b4154a27088",
+  "cases": [
+    {
+      "name": "breadbowl-embed-v1.3 bfloat16 compute, float16 storage",
+      "fields": {
+        "format": "breadbowl_representation_v1",
+        "model_representation_id": "a3a28d3a58c1cfca4443dbee40d004cb3d1199a1a74661e6430c469e8ad4c316",
+        "compute_dtype": "bfloat16",
+        "stored_dtype": "float16",
+        "slot_schema_version": 1,
+        "routing_normalization": "l2",
+        "value_normalization": "none",
+        "dimensions": {
+          "slots": 16,
+          "routing_dim": 256,
+          "value_dim": 256,
+          "attention_heads": 4
+        }
+      },
+      "canonical_json": "{\"compute_dtype\":\"bfloat16\",\"dimensions\":{\"attention_heads\":4,\"routing_dim\":256,\"slots\":16,\"value_dim\":256},\"format\":\"breadbowl_representation_v1\",\"model_representation_id\":\"a3a28d3a58c1cfca4443dbee40d004cb3d1199a1a74661e6430c469e8ad4c316\",\"routing_normalization\":\"l2\",\"slot_schema_version\":1,\"stored_dtype\":\"float16\",\"value_normalization\":\"none\"}",
+      "id": "sha256:93153068f8158c80d43e99ec2861fc54cac5e47976e6cd85d79ab729a090db97"
+    },
+    {
+      "name": "breadbowl-embed-v1.3 float32 compute, float16 storage",
+      "fields": {
+        "format": "breadbowl_representation_v1",
+        "model_representation_id": "12fd9e4fee2e2e64a4fbdb8df15372f7e42a5c9187edf351d6fbc981af36bd94",
+        "compute_dtype": "float32",
+        "stored_dtype": "float16",
+        "slot_schema_version": 1,
+        "routing_normalization": "l2",
+        "value_normalization": "none",
+        "dimensions": {
+          "slots": 16,
+          "routing_dim": 256,
+          "value_dim": 256,
+          "attention_heads": 4
+        }
+      },
+      "canonical_json": "{\"compute_dtype\":\"float32\",\"dimensions\":{\"attention_heads\":4,\"routing_dim\":256,\"slots\":16,\"value_dim\":256},\"format\":\"breadbowl_representation_v1\",\"model_representation_id\":\"12fd9e4fee2e2e64a4fbdb8df15372f7e42a5c9187edf351d6fbc981af36bd94\",\"routing_normalization\":\"l2\",\"slot_schema_version\":1,\"stored_dtype\":\"float16\",\"value_normalization\":\"none\"}",
+      "id": "sha256:66339e9e9edc2935c051af6493ae6f1fa20902ec106e4b5f5f626fb8fb31d716"
+    },
+    {
+      "name": "breadbowl-embed-v1.3 float16 compute, float16 storage",
+      "fields": {
+        "format": "breadbowl_representation_v1",
+        "model_representation_id": "d77fabde2f819fb002f6057fac9a1981131363d25c29f818b662592a458832b5",
+        "compute_dtype": "float16",
+        "stored_dtype": "float16",
+        "slot_schema_version": 1,
+        "routing_normalization": "l2",
+        "value_normalization": "none",
+        "dimensions": {
+          "slots": 16,
+          "routing_dim": 256,
+          "value_dim": 256,
+          "attention_heads": 4
+        }
+      },
+      "canonical_json": "{\"compute_dtype\":\"float16\",\"dimensions\":{\"attention_heads\":4,\"routing_dim\":256,\"slots\":16,\"value_dim\":256},\"format\":\"breadbowl_representation_v1\",\"model_representation_id\":\"d77fabde2f819fb002f6057fac9a1981131363d25c29f818b662592a458832b5\",\"routing_normalization\":\"l2\",\"slot_schema_version\":1,\"stored_dtype\":\"float16\",\"value_normalization\":\"none\"}",
+      "id": "sha256:ee494ea6f6f58d01ce71c532b414a1d2ce2dcf28a7728047eedb891909ded549"
+    },
+    {
+      "name": "breadbowl-embed-v1.3 bfloat16 compute, float32 storage",
+      "fields": {
+        "format": "breadbowl_representation_v1",
+        "model_representation_id": "a3a28d3a58c1cfca4443dbee40d004cb3d1199a1a74661e6430c469e8ad4c316",
+        "compute_dtype": "bfloat16",
+        "stored_dtype": "float32",
+        "slot_schema_version": 1,
+        "routing_normalization": "l2",
+        "value_normalization": "none",
+        "dimensions": {
+          "slots": 16,
+          "routing_dim": 256,
+          "value_dim": 256,
+          "attention_heads": 4
+        }
+      },
+      "canonical_json": "{\"compute_dtype\":\"bfloat16\",\"dimensions\":{\"attention_heads\":4,\"routing_dim\":256,\"slots\":16,\"value_dim\":256},\"format\":\"breadbowl_representation_v1\",\"model_representation_id\":\"a3a28d3a58c1cfca4443dbee40d004cb3d1199a1a74661e6430c469e8ad4c316\",\"routing_normalization\":\"l2\",\"slot_schema_version\":1,\"stored_dtype\":\"float32\",\"value_normalization\":\"none\"}",
+      "id": "sha256:39d96998bb8798ae92d34b6a69ab23405a72ffe5a9def9b34641ed1b87c75126"
+    },
+    {
+      "name": "synthetic: non-ASCII is escaped",
+      "fields": {
+        "format": "breadbowl_representation_v1",
+        "model_representation_id": "abababababababababababababababababababababababababababababababab",
+        "compute_dtype": "float32",
+        "stored_dtype": "float16",
+        "slot_schema_version": 1,
+        "routing_normalization": "l2",
+        "value_normalization": "l2-é",
+        "dimensions": {
+          "slots": 16,
+          "routing_dim": 256,
+          "value_dim": 256,
+          "attention_heads": 4
+        }
+      },
+      "canonical_json": "{\"compute_dtype\":\"float32\",\"dimensions\":{\"attention_heads\":4,\"routing_dim\":256,\"slots\":16,\"value_dim\":256},\"format\":\"breadbowl_representation_v1\",\"model_representation_id\":\"abababababababababababababababababababababababababababababababab\",\"routing_normalization\":\"l2\",\"slot_schema_version\":1,\"stored_dtype\":\"float16\",\"value_normalization\":\"l2-\\u00e9\"}",
+      "id": "sha256:01bbc5e1add06d0375a3c760cd30f97c6c61ef49892c7e76477aa63694ab936d"
+    }
+  ]
+}

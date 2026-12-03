@@ -18,7 +18,7 @@ This repository contains the model implementation and local research tools, and 
 | `breadbowl` (Python, `import breadbowl`) | Call the hosted BreadBowl Embed API (`bb-embed` v1.3) over HTTP. Depends only on `httpx`; no model, no PyTorch. | [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) |
 | `@breadbowl/embed` (TypeScript/JavaScript) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
 
-The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). Each SDK's README has its install and test commands.
+The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v2.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v2.yaml). Each SDK's README has its install and test commands.
 
 ## Install
 

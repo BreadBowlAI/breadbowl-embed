@@ -22,7 +22,7 @@ import { parse } from 'yaml';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
-const specPath = resolve(repoRoot, 'sdks/openapi/bb-embed.v1.yaml');
+const specPath = resolve(repoRoot, 'sdks/openapi/bb-embed.v2.yaml');
 const outputs = [
   resolve(repoRoot, 'sdks/typescript/test/fixtures/contract.json'),
   resolve(repoRoot, 'sdks/python/tests/fixtures/contract.json'),
