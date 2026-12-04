@@ -1,4 +1,4 @@
-"""Python client for the BreadBowl Embed API v2.
+"""Python client for the BreadBowl Embed API.
 
 >>> from breadbowl import BreadBowl
 >>> client = BreadBowl()  # API key from BREADBOWL_API_KEY or `breadbowl login`

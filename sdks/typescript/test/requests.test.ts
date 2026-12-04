@@ -56,7 +56,7 @@ const CASES: Case[] = [
     operation: 'listModels',
     run: (c) => c.models.list({ limit: 5 }),
     response: page([example('getModel')]),
-    path: '/v2/models',
+    path: '/v1/models',
     query: { limit: '5' },
     check: (p: Page<any>) => {
       expect(p).toBeInstanceOf(Page);
@@ -68,14 +68,14 @@ const CASES: Case[] = [
     operation: 'getModel',
     run: (c) => c.models.get('breadbowl-embed'),
     response: example('getModel'),
-    path: '/v2/models/breadbowl-embed',
+    path: '/v1/models/breadbowl-embed',
     check: (m) => expect(m.limits.max_documents_per_batch).toBe(1000),
   },
   {
     operation: 'encode',
     run: (c) => c.encode(req('encode')),
     response: example('encode'),
-    path: '/v2/encode',
+    path: '/v1/encode',
     body: req('encode'),
     check: (r) => expect(r.data[0].routing.shape).toEqual([16, 256]),
   },
@@ -83,7 +83,7 @@ const CASES: Case[] = [
     operation: 'rerank',
     run: (c) => c.rerank(req('rerank')),
     response: example('rerank'),
-    path: '/v2/rerank',
+    path: '/v1/rerank',
     body: req('rerank'),
     check: (r) => expect(r.results.map((x: any) => x.id)).toEqual([null, 'refunds']),
   },
@@ -91,7 +91,7 @@ const CASES: Case[] = [
     operation: 'tokenize',
     run: (c) => c.tokenize({ input: ['Keys rotate'], input_type: 'document', include_tokens: true }),
     response: tokenizeResponse(),
-    path: '/v2/tokenize',
+    path: '/v1/tokenize',
     body: { input: ['Keys rotate'], input_type: 'document', include_tokens: true },
     check: (r) => expect(r.data[0].untruncated_token_count).toBe(4),
   },
@@ -99,7 +99,7 @@ const CASES: Case[] = [
     operation: 'listIndexes',
     run: (c) => c.indexes.list({ name: 'support-articles', limit: 1 }),
     response: page([example('getIndex')], 'c1'),
-    path: '/v2/indexes',
+    path: '/v1/indexes',
     query: { name: 'support-articles', limit: '1' },
     check: (p: Page<any>) => {
       expect(p.hasMore).toBe(true);
@@ -111,7 +111,7 @@ const CASES: Case[] = [
     run: (c) => c.indexes.create(req('createIndex')),
     status: 201,
     response: example('createIndex', 201),
-    path: '/v2/indexes',
+    path: '/v1/indexes',
     body: req('createIndex'),
     check: (r) => expect(r.id).toBe(INDEX_ID),
   },
@@ -119,14 +119,14 @@ const CASES: Case[] = [
     operation: 'getIndex',
     run: (c) => c.indexes.get('support-articles'),
     response: example('getIndex'),
-    path: '/v2/indexes/support-articles',
+    path: '/v1/indexes/support-articles',
     check: (r) => expect(r.model_status).toBe('served'),
   },
   {
     operation: 'updateIndex',
     run: (c) => c.indexes.update({ id: INDEX_ID }, { name: 'kb', labels: { team: 'support' } }),
     response: example('getIndex'),
-    path: `/v2/indexes/${INDEX_ID}`,
+    path: `/v1/indexes/${INDEX_ID}`,
     body: { name: 'kb', labels: { team: 'support' } },
     check: (r) => expect(r.name).toBe('support-articles'),
   },
@@ -134,14 +134,14 @@ const CASES: Case[] = [
     operation: 'deleteIndex',
     run: (c) => c.indexes.delete('support-articles'),
     response: deleteIndexResponse(),
-    path: '/v2/indexes/support-articles',
+    path: '/v1/indexes/support-articles',
     check: (r) => expect(r.deleted).toBe(true),
   },
   {
     operation: 'listDocuments',
     run: (c) => c.indexes.documents.list('kb', { docIdPrefix: 'doc-', limit: 50 }),
     response: page([documentSummary('doc-1')]),
-    path: '/v2/indexes/kb/documents',
+    path: '/v1/indexes/kb/documents',
     query: { doc_id_prefix: 'doc-', limit: '50' },
     check: (p: Page<any>) => expect(p.data[0].doc_id).toBe('doc-1'),
   },
@@ -149,7 +149,7 @@ const CASES: Case[] = [
     operation: 'upsertDocuments',
     run: (c) => c.indexes.documents.upsert('kb', req('upsertDocuments').documents, { wait: 10 }),
     response: example('upsertDocuments'),
-    path: '/v2/indexes/kb/documents',
+    path: '/v1/indexes/kb/documents',
     body: req('upsertDocuments'),
     prefer: 'wait=10',
     check: (r) => expect(r.counts.failed).toBe(1),
@@ -159,7 +159,7 @@ const CASES: Case[] = [
     run: (c) => c.indexes.documents.deleteMany('kb', { filter: { field: 'source', op: 'eq', value: 'docs' } }),
     status: 202,
     response: runningOperation({ type: 'documents.delete' }),
-    path: '/v2/indexes/kb/documents/delete',
+    path: '/v1/indexes/kb/documents/delete',
     body: { filter: { field: 'source', op: 'eq', value: 'docs' } },
     check: (r) => expect(r.status).toBe('running'),
   },
@@ -167,7 +167,7 @@ const CASES: Case[] = [
     operation: 'getDocument',
     run: (c) => c.indexes.documents.get('kb', 'a/b c', { include: ['chunks', 'text'], encodingFormat: 'float', dtype: 'float32' }),
     response: example('getDocument'),
-    path: '/v2/indexes/kb/documents/a%2Fb%20c',
+    path: '/v1/indexes/kb/documents/a%2Fb%20c',
     query: { include: 'chunks,text', encoding_format: 'float', dtype: 'float32' },
     check: (r) => expect(r.chunks[0].char_end).toBe(70),
   },
@@ -175,7 +175,7 @@ const CASES: Case[] = [
     operation: 'putDocument',
     run: (c) => c.indexes.documents.put('kb', 'doc-1', { text: 'Keys rotate.', metadata: { year: 2026 } }),
     response: completedOperation(),
-    path: '/v2/indexes/kb/documents/doc-1',
+    path: '/v1/indexes/kb/documents/doc-1',
     body: { text: 'Keys rotate.', metadata: { year: 2026 } },
     check: (r) => expect(r.status).toBe('completed'),
   },
@@ -183,7 +183,7 @@ const CASES: Case[] = [
     operation: 'updateDocument',
     run: (c) => c.indexes.documents.update('kb', 'doc-1', { metadata: { year: 2027 }, remove: ['draft'] }),
     response: example('getDocument'),
-    path: '/v2/indexes/kb/documents/doc-1',
+    path: '/v1/indexes/kb/documents/doc-1',
     body: { metadata: { year: 2027 }, remove: ['draft'] },
     check: (r) => expect(r.doc_id).toBe('doc-1'),
   },
@@ -191,14 +191,14 @@ const CASES: Case[] = [
     operation: 'deleteDocument',
     run: (c) => c.indexes.documents.delete('kb', 'doc-1'),
     response: deleteDocumentResponse(),
-    path: '/v2/indexes/kb/documents/doc-1',
+    path: '/v1/indexes/kb/documents/doc-1',
     check: (r) => expect(r.chunk_count).toBe(1),
   },
   {
     operation: 'searchIndex',
     run: (c) => c.search('support-articles', req('searchIndex')),
     response: example('searchIndex'),
-    path: '/v2/indexes/support-articles/search',
+    path: '/v1/indexes/support-articles/search',
     body: req('searchIndex'),
     check: (r) => expect(r.results[0].doc_id).toBe('doc-1'),
   },
@@ -206,7 +206,7 @@ const CASES: Case[] = [
     operation: 'listOperations',
     run: (c) => c.operations.list({ index: 'kb', status: 'running', limit: 10 }),
     response: page([runningOperation()]),
-    path: '/v2/operations',
+    path: '/v1/operations',
     query: { index: 'kb', status: 'running', limit: '10' },
     check: (p: Page<any>) => expect(p.data[0].id).toBe(OP_ID),
   },
@@ -214,14 +214,14 @@ const CASES: Case[] = [
     operation: 'getOperation',
     run: (c) => c.operations.get(OP_ID),
     response: example('getOperation'),
-    path: `/v2/operations/${OP_ID}`,
+    path: `/v1/operations/${OP_ID}`,
     check: (r) => expect(r.items).toHaveLength(2),
   },
   {
     operation: 'listOperationItems',
     run: (c) => c.operations.listItems({ id: OP_ID }, { status: 'failed', limit: 100 }),
     response: page(operationItems().filter((i) => i.status === 'failed')),
-    path: `/v2/operations/${OP_ID}/items`,
+    path: `/v1/operations/${OP_ID}/items`,
     query: { status: 'failed', limit: '100' },
     check: (p: Page<any>) => expect(p.data[0].error.code).toBe('quota_exceeded'),
   },
@@ -229,28 +229,28 @@ const CASES: Case[] = [
     operation: 'cancelOperation',
     run: (c) => c.operations.cancel(OP_ID),
     response: runningOperation({ cancel_requested: true }),
-    path: `/v2/operations/${OP_ID}/cancel`,
+    path: `/v1/operations/${OP_ID}/cancel`,
     check: (r) => expect(r.cancel_requested).toBe(true),
   },
   {
     operation: 'getOrganization',
     run: (c) => c.organization.get(),
     response: example('getOrganization'),
-    path: '/v2/organization',
+    path: '/v1/organization',
     check: (r) => expect(r.limits.monthly_input_tokens).toBe('50000000'),
   },
   {
     operation: 'getUsage',
     run: (c) => c.usage.summary(),
     response: example('getUsage'),
-    path: '/v2/usage',
+    path: '/v1/usage',
     check: (r) => expect(r.remaining.input_tokens).toBe('48750000'),
   },
   {
     operation: 'getDailyUsage',
     run: (c) => c.usage.daily({ start: '2026-12-01', end: new Date(Date.UTC(2026, 11, 2, 23, 59)), groupBy: 'index' }),
     response: dailyUsage(),
-    path: '/v2/usage/daily',
+    path: '/v1/usage/daily',
     query: { start: '2026-12-01', end: '2026-12-02', group_by: 'index' },
     check: (r) => expect(r.data).toHaveLength(2),
   },
@@ -258,7 +258,7 @@ const CASES: Case[] = [
     operation: 'listApiKeys',
     run: (c) => c.apiKeys.list({ status: 'active' }),
     response: page([apiKey()]),
-    path: '/v2/api-keys',
+    path: '/v1/api-keys',
     query: { status: 'active' },
     check: (p: Page<any>) => expect(p.data[0].prefix).toBe('bb_live_Xk2'),
   },
@@ -267,7 +267,7 @@ const CASES: Case[] = [
     run: (c) => c.apiKeys.create({ name: 'ingest worker', scopes: ['indexes:read', 'indexes:write'] }),
     status: 201,
     response: createdApiKey(),
-    path: '/v2/api-keys',
+    path: '/v1/api-keys',
     body: { name: 'ingest worker', scopes: ['indexes:read', 'indexes:write'] },
     check: (r) => expect(r.secret).toMatch(/^bb_live_/),
   },
@@ -275,14 +275,14 @@ const CASES: Case[] = [
     operation: 'getApiKey',
     run: (c) => c.apiKeys.get(KEY_ID),
     response: apiKey(),
-    path: `/v2/api-keys/${KEY_ID}`,
+    path: `/v1/api-keys/${KEY_ID}`,
     check: (r) => expect(r.status).toBe('active'),
   },
   {
     operation: 'updateApiKey',
     run: (c) => c.apiKeys.update(KEY_ID, { rate_limits: { requests_per_minute: 60 } }),
     response: apiKey({ rate_limits: { requests_per_minute: 60, max_concurrent_requests: 4 } }),
-    path: `/v2/api-keys/${KEY_ID}`,
+    path: `/v1/api-keys/${KEY_ID}`,
     body: { rate_limits: { requests_per_minute: 60 } },
     check: (r) => expect(r.rate_limits.requests_per_minute).toBe(60),
   },
@@ -290,7 +290,7 @@ const CASES: Case[] = [
     operation: 'revokeApiKey',
     run: (c) => c.apiKeys.revoke(KEY_ID),
     response: apiKey({ status: 'revoked', revoked_at: '2026-12-03T11:00:00Z' }),
-    path: `/v2/api-keys/${KEY_ID}/revoke`,
+    path: `/v1/api-keys/${KEY_ID}/revoke`,
     check: (r) => expect(r.status).toBe('revoked'),
   },
   {
@@ -298,7 +298,7 @@ const CASES: Case[] = [
     run: (c) => c.apiKeys.rotate(KEY_ID, { grace_period_seconds: 3600 }),
     status: 201,
     response: createdApiKey(),
-    path: `/v2/api-keys/${KEY_ID}/rotate`,
+    path: `/v1/api-keys/${KEY_ID}/rotate`,
     body: { grace_period_seconds: 3600 },
     check: (r) => expect(r.secret).toBeTruthy(),
   },
@@ -361,11 +361,11 @@ describe('response metadata', () => {
   });
 
   it('a 202 operation carries Retry-After and Location', async () => {
-    const server = new MockServer().add(runningOperation(), 202, { 'Retry-After': '2', Location: `/v2/operations/${OP_ID}` });
+    const server = new MockServer().add(runningOperation(), 202, { 'Retry-After': '2', Location: `/v1/operations/${OP_ID}` });
     const op = await makeClient(server).indexes.documents.upsert('kb', [{ doc_id: 'a', text: 'b' }]);
     expect(op.meta.status).toBe(202);
     expect(op.meta.retryAfter).toBe(2);
-    expect(op.meta.headers.get('location')).toBe(`/v2/operations/${OP_ID}`);
+    expect(op.meta.headers.get('location')).toBe(`/v1/operations/${OP_ID}`);
   });
 
   it('readiness 503 resolves ok:false and is not retried', async () => {
@@ -389,7 +389,7 @@ describe('path segments', () => {
       '%C3%A9%20%F0%9F%91%8B',
       '%24%26%241',
     ]);
-    expect(server.requests.every((r) => r.url.pathname.startsWith('/v2/indexes/kb/documents/'))).toBe(true);
+    expect(server.requests.every((r) => r.url.pathname.startsWith('/v1/indexes/kb/documents/'))).toBe(true);
   });
 
   it('"." and ".." are refused: a URL parser would remove them and address another resource', async () => {
@@ -434,17 +434,17 @@ describe('index handle', () => {
     await idx.update({ description: 'x' });
     await idx.delete();
     expect(server.requests.map((r) => `${r.method} ${r.url.pathname}`)).toEqual([
-      `POST /v2/indexes/${INDEX_ID}/search`,
-      `POST /v2/indexes/${INDEX_ID}/documents`,
-      `PUT /v2/indexes/${INDEX_ID}/documents/d`,
-      `GET /v2/indexes/${INDEX_ID}/documents/d`,
-      `GET /v2/indexes/${INDEX_ID}/documents`,
-      `PATCH /v2/indexes/${INDEX_ID}/documents/d`,
-      `DELETE /v2/indexes/${INDEX_ID}/documents/d`,
-      `POST /v2/indexes/${INDEX_ID}/documents/delete`,
-      `GET /v2/indexes/${INDEX_ID}`,
-      `PATCH /v2/indexes/${INDEX_ID}`,
-      `DELETE /v2/indexes/${INDEX_ID}`,
+      `POST /v1/indexes/${INDEX_ID}/search`,
+      `POST /v1/indexes/${INDEX_ID}/documents`,
+      `PUT /v1/indexes/${INDEX_ID}/documents/d`,
+      `GET /v1/indexes/${INDEX_ID}/documents/d`,
+      `GET /v1/indexes/${INDEX_ID}/documents`,
+      `PATCH /v1/indexes/${INDEX_ID}/documents/d`,
+      `DELETE /v1/indexes/${INDEX_ID}/documents/d`,
+      `POST /v1/indexes/${INDEX_ID}/documents/delete`,
+      `GET /v1/indexes/${INDEX_ID}`,
+      `PATCH /v1/indexes/${INDEX_ID}`,
+      `DELETE /v1/indexes/${INDEX_ID}`,
     ]);
   });
 });

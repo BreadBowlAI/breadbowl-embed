@@ -5,7 +5,7 @@ their own changelogs.
 
 ## 0.3.0
 
-Local use and the hosted BreadBowl Embed API v2 are interchangeable. The library computes the
+Local use and the hosted BreadBowl Embed API (release 1.3) are interchangeable. The library computes the
 API's representation identity, chunks documents with the hosted chunker, and evaluates the API's
 metadata filters. Indexes can be updated in place. v1.3 encodings, scores, tokens and the
 representation id are unchanged from 0.2: they are bit-identical in float32 and bfloat16.

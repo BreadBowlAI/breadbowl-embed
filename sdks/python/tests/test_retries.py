@@ -267,7 +267,7 @@ def test_default_headers_and_user_agent(api: MockAPI) -> None:
     client.usage.summary()
     assert api.last.headers["x-team"] == "search"
     assert api.last.headers["user-agent"].startswith("breadbowl-python/0.2.0")
-    assert api.last.path == "/v2/usage"
+    assert api.last.path == "/v1/usage"
 
 
 # ---------------------------------------------------------------------------- async

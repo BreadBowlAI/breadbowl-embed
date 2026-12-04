@@ -16,7 +16,7 @@ from breadbowl._generated import ERROR_CODES
 HERE = Path(__file__).resolve().parent
 FIXTURES: dict[str, Any] = json.loads((HERE / "fixtures" / "contract.json").read_text(encoding="utf-8"))
 REPO_ROOT = HERE.parents[2]
-SPEC_PATH = REPO_ROOT / "sdks" / "openapi" / "bb-embed.v2.yaml"
+SPEC_PATH = REPO_ROOT / "sdks" / "openapi" / "bb-embed.v1.yaml"
 SIBLING_FIXTURE = REPO_ROOT / "sdks" / "typescript" / "test" / "fixtures" / "contract.json"
 CONFORMANCE = REPO_ROOT / "conformance" / "representation_ids.json"
 BASE_URL = "https://api.test"

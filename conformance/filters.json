@@ -1,5 +1,5 @@
 {
-  "$comment": "Conformance cases for metadata filters (bb-embed v2 Filter). Shared by the breadbowl-embed library, the SDKs and the hosted service. `cases`: the ids of `records` each filter matches, in record order. `invalid`: filters every implementation must reject; `path` locates the offending part from the filter's root (object keys and array positions). Written by tools/make_conformance.py filters.",
+  "$comment": "Conformance cases for metadata filters (bb-embed API Filter). Shared by the breadbowl-embed library, the SDKs and the hosted service. `cases`: the ids of `records` each filter matches, in record order. `invalid`: filters every implementation must reject; `path` locates the offending part from the filter's root (object keys and array positions). Written by tools/make_conformance.py filters.",
   "version": 1,
   "limits": {
     "max_depth": 4,

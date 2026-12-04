@@ -1,4 +1,4 @@
-// Opt-in: the SDK against a running v2 API. Set BREADBOWL_LIVE_BASE_URL and BREADBOWL_LIVE_API_KEY
+// Opt-in: the SDK against a running API. Set BREADBOWL_LIVE_BASE_URL and BREADBOWL_LIVE_API_KEY
 // (a key with every scope, on an organization you can write test indexes to). For a local API with
 // a fake model worker, run `pnpm dev:fake` in the service's services/api; it prints both values.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';

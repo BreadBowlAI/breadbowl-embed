@@ -56,19 +56,19 @@ class FakeServer:
 
     # -------------------------------------------------------------- routes
     def __call__(self, req: Recorded) -> httpx.Response:
-        if req.method == "GET" and re.fullmatch(r"/v2/indexes/[^/]+", req.path):
+        if req.method == "GET" and re.fullmatch(r"/v1/indexes/[^/]+", req.path):
             body = response_body("getIndex")
             body["id"] = INDEX_ID
             return httpx.Response(200, json=body)
-        if req.method == "GET" and req.path.startswith("/v2/models/"):
+        if req.method == "GET" and req.path.startswith("/v1/models/"):
             if self.model_status != 200:
                 return httpx.Response(self.model_status, json=error_body("not_found"))
             body = response_body("getModel")
             body["limits"].update(self.limits)
             return httpx.Response(200, json=body)
-        if req.method == "POST" and req.path == f"/v2/indexes/{INDEX_ID}/documents":
+        if req.method == "POST" and req.path == f"/v1/indexes/{INDEX_ID}/documents":
             return self.upsert(req)
-        m = re.fullmatch(r"/v2/operations/([^/]+)", req.path)
+        m = re.fullmatch(r"/v1/operations/([^/]+)", req.path)
         if req.method == "GET" and m:
             return self.get_operation(m.group(1))
         raise AssertionError(f"unexpected {req.method} {req.path}")
@@ -196,7 +196,7 @@ def test_batch_size_defaults_to_and_is_capped_by_the_model_limit() -> None:
     client, api = make_client(server)
     client.ingest("kb", docs(10))
     assert [len(b) for b in server.batches] == [4, 4, 2]
-    assert api.requests[1].path == "/v2/models/breadbowl-embed-v1.3"
+    assert api.requests[1].path == "/v1/models/breadbowl-embed-v1.3"
     server2 = FakeServer(limits={"max_documents_per_batch": 4})
     client2, _ = make_client(server2)
     client2.ingest("kb", docs(10), batch_size=100)

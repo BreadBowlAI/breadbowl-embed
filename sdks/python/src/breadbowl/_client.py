@@ -51,7 +51,7 @@ _UNSET: Any = object()
 
 
 class BreadBowl(BaseClient):
-    """Synchronous client for the BreadBowl Embed v2 API.
+    """Synchronous client for the BreadBowl Embed API.
 
     >>> client = BreadBowl()  # BREADBOWL_API_KEY, or the key stored by `breadbowl login`
     >>> hits = client.search("support-articles", "How do I rotate a key?", top_k=5)

@@ -1,4 +1,4 @@
-// The BreadBowl client: resources mirroring the v2 API over the generated contract types.
+// The BreadBowl client: resources mirroring the API over the generated contract types.
 import { APIClientCore, type ClientOptions, type MutationOptions, type OperationRequestOptions, type RequestOptions, type WithMeta } from './core.js';
 import { ingest, type IngestOptions, type IngestResult, type IngestSource } from './ingest.js';
 import { OperationsResource } from './operations.js';

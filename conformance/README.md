@@ -6,7 +6,7 @@ change to the contract; bump `version` and regenerate, never edit a generated fi
 
 | File | What it pins | Written by |
 | --- | --- | --- |
-| `representation_ids.json` | `Representation.id` (`sha256:…`) from its fields, as specified by the `Representation` schema of `sdks/openapi/bb-embed.v2.yaml`. | by hand |
+| `representation_ids.json` | `Representation.id` (`sha256:…`) from its fields, as specified by the `Representation` schema of `sdks/openapi/bb-embed.v1.yaml`. | by hand |
 | `chunking.json` | Token-window chunking (`ChunkingConfig`, strategy `token_window`) with the v1.3 tokenizer: each chunk's token window, code-point offsets and text, and configs that must be rejected. | `python tools/make_conformance.py chunking --model <v1.3 release>` |
 | `filters.json` | Metadata filters (`Filter`): which records each filter matches, and invalid filters with the location of the error. | `python tools/make_conformance.py filters` |
 

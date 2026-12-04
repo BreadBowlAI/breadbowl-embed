@@ -84,7 +84,7 @@ export type DocumentInput = { doc_id: S['DocId'] } & DocumentFields & ({ text: s
 
 export type UpsertDocumentsRequest = Omit<S['UpsertDocumentsRequest'], 'documents'> & { documents: DocumentInput[] };
 
-/** The body of `PUT /v2/indexes/{index}/documents/{doc_id}`. */
+/** The body of `PUT /v1/indexes/{index}/documents/{doc_id}`. */
 export type PutDocumentRequest = DocumentFields &
   Pick<S['PutDocumentRequest'], 'representation_id' | 'force'> &
   ({ text: string } | { chunks: PrecomputedChunk[] });

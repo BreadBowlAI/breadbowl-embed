@@ -26,7 +26,7 @@ interface FakeOp {
 }
 
 interface FakeOptions {
-  /** Model limits served by GET /v2/models/{id}. */
+  /** Model limits served by GET /v1/models/{id}. */
   limits?: Record<string, number>;
   /** Polls an operation stays running for (default 1). */
   pollsUntilDone?: number;
@@ -70,15 +70,15 @@ class FakeService {
     const intercepted = await this.options.intercept?.(req);
     if (intercepted) return intercepted;
     const path = req.url.pathname;
-    if (req.method === 'GET' && /^\/v2\/indexes\/[^/]+$/.test(path)) return { body: example('getIndex') };
-    if (req.method === 'GET' && path.startsWith('/v2/models/')) {
+    if (req.method === 'GET' && /^\/v1\/indexes\/[^/]+$/.test(path)) return { body: example('getIndex') };
+    if (req.method === 'GET' && path.startsWith('/v1/models/')) {
       const model = example('getModel');
       return { body: { ...model, limits: { ...model.limits, ...this.options.limits } } };
     }
     if (req.method === 'POST' && path.endsWith('/documents')) return this.upsert(req);
-    const items = /^\/v2\/operations\/([^/]+)\/items$/.exec(path);
+    const items = /^\/v1\/operations\/([^/]+)\/items$/.exec(path);
     if (items) return this.listItems(items[1]!, req);
-    const get = /^\/v2\/operations\/([^/]+)$/.exec(path);
+    const get = /^\/v1\/operations\/([^/]+)$/.exec(path);
     if (get) return this.poll(get[1]!);
     throw new Error(`fake service: no route for ${req.method} ${path}`);
   }
@@ -115,7 +115,7 @@ class FakeService {
     this.byKey.set(key, id);
     this.open++;
     this.maxOpen = Math.max(this.maxOpen, this.open);
-    return { status: 202, body: op, headers: { Location: `/v2/operations/${id}`, 'Retry-After': '1' } };
+    return { status: 202, body: op, headers: { Location: `/v1/operations/${id}`, 'Retry-After': '1' } };
   }
 
   private itemsOf(f: FakeOp): OperationItem[] {
@@ -191,7 +191,7 @@ describe('batching', () => {
     const fake = new FakeService({ limits: { max_documents_per_batch: 3 } });
     const result = await fake.client().ingest('kb', docs(8));
     expect(fake.batches.map((b) => b.docIds.length)).toEqual([3, 3, 2]);
-    expect(fake.server.requests.slice(0, 2).map((r) => r.url.pathname)).toEqual(['/v2/indexes/kb', '/v2/models/breadbowl-embed-v1.3']);
+    expect(fake.server.requests.slice(0, 2).map((r) => r.url.pathname)).toEqual(['/v1/indexes/kb', '/v1/models/breadbowl-embed-v1.3']);
     expect(result.counts).toEqual({ upserted: 8, unchanged: 0, failed: 0 });
     expect(result.documents).toBe(8);
     expect(result.batches).toBe(3);
@@ -274,7 +274,7 @@ describe('batching', () => {
 
   it('falls back to the default limits when they cannot be read', async () => {
     const fake = new FakeService({
-      intercept: (req) => (req.method === 'GET' && req.url.pathname.startsWith('/v2/models/') ? { status: 404, body: errorBody('not_found') } : undefined),
+      intercept: (req) => (req.method === 'GET' && req.url.pathname.startsWith('/v1/models/') ? { status: 404, body: errorBody('not_found') } : undefined),
     });
     await fake.client().ingest('kb', docs(1001));
     expect(fake.batches.map((b) => b.docIds.length)).toEqual([DEFAULT_LIMITS.max_documents_per_batch, 1]);
@@ -468,7 +468,7 @@ describe('checkpoints and resume', () => {
     const slowFirst: FakeService = new FakeService({
       limits: { max_documents_per_batch: 2 },
       intercept: async (req) => {
-        const id = /^\/v2\/operations\/([^/]+)$/.exec(req.url.pathname)?.[1];
+        const id = /^\/v1\/operations\/([^/]+)$/.exec(req.url.pathname)?.[1];
         const f = id === undefined ? undefined : slowFirst.ops.get(id);
         if (!f || !slowFirst.batches.find((b) => b.key === f.key)!.docIds.includes('doc-0')) return undefined;
         const others = [...slowFirst.ops.values()].filter((o) => o !== f);
@@ -646,7 +646,7 @@ describe('abort', () => {
     const fake = new FakeService({
       pollsUntilDone: 1000,
       intercept: (req) => {
-        if (req.url.pathname.startsWith('/v2/operations/')) controller.abort();
+        if (req.url.pathname.startsWith('/v1/operations/')) controller.abort();
         return undefined;
       },
     });
@@ -696,6 +696,6 @@ describe('index handle', () => {
     const fake = new FakeService();
     const result = await fake.client().index({ id: INDEX_ID }).ingest(docs(2));
     expect(result.index).toBe(INDEX_ID);
-    expect(fake.upserts[0]!.url.pathname).toBe(`/v2/indexes/${INDEX_ID}/documents`);
+    expect(fake.upserts[0]!.url.pathname).toBe(`/v1/indexes/${INDEX_ID}/documents`);
   });
 });

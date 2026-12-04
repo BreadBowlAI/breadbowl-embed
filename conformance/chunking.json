@@ -1,5 +1,5 @@
 {
-  "$comment": "Conformance cases for chunking (bb-embed v2 ChunkingConfig, token_window). Shared by the breadbowl-embed library, the SDKs and the hosted service. Each case chunks texts[text] with configs[config] (resolved in `chunking`) and the model's tokenizer; offsets are Unicode code points, end-exclusive; chunk text is text[char_start:char_end]; token_count is the text's content tokens. `invalid_configs` must be rejected, naming `field`. Written by tools/make_conformance.py chunking.",
+  "$comment": "Conformance cases for chunking (bb-embed API ChunkingConfig, token_window). Shared by the breadbowl-embed library, the SDKs and the hosted service. Each case chunks texts[text] with configs[config] (resolved in `chunking`) and the model's tokenizer; offsets are Unicode code points, end-exclusive; chunk text is text[char_start:char_end]; token_count is the text's content tokens. `invalid_configs` must be rejected, naming `field`. Written by tools/make_conformance.py chunking.",
   "version": 1,
   "generated_with": {
     "breadbowl_embed": "0.3.0"

@@ -23,7 +23,7 @@ jobs:
           "huggingface-hub==${{ matrix.stack.hub }}" "safetensors==${{ matrix.stack.safetensors }}" '.[dev,faiss]'
       - run: python -m pytest
 
-  # HTTP client SDKs (sdks/). Each one is generated from sdks/openapi/bb-embed.v2.yaml; the
+  # HTTP client SDKs (sdks/). Each one is generated from sdks/openapi/bb-embed.v1.yaml; the
   # --check steps fail when generated code or the shared test fixtures are stale.
   sdk-python:
     runs-on: ubuntu-latest

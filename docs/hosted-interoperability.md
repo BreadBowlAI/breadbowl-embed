@@ -1,9 +1,9 @@
 # Local and hosted: one representation
 
-The library and the hosted BreadBowl Embed API (`bb-embed` v2) compute the same things in the same
+The library and the hosted BreadBowl Embed API (`bb-embed`, release 1.3) compute the same things in the same
 way. Code written against either one can move to the other:
 
-| | library (0.3) | hosted API v2 |
+| | library (0.3) | hosted API (1.3) |
 |---|---|---|
 | representation identity | `Representation`, `BreadBowl.representation()` | `Representation` object, `representation_id` |
 | splitting long documents | `BreadBowl.chunk`, `BreadBowlTokenizer.chunk`, `ChunkingConfig` | index `chunking` settings |

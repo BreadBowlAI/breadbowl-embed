@@ -21,7 +21,7 @@ if not SPEC_PATH.exists():  # pragma: no cover - e.g. running from an sdist
 
 SPEC_BYTES = SPEC_PATH.read_bytes()
 SPEC: dict[str, Any] = yaml.safe_load(SPEC_BYTES)
-SPEC_URI = "urn:bb-embed:v2"
+SPEC_URI = "urn:bb-embed:v1"
 REGISTRY = referencing.Registry().with_resource(SPEC_URI, DRAFT202012.create_resource(SPEC))
 SCHEMAS: dict[str, Any] = SPEC["components"]["schemas"]
 EXAMPLES: dict[str, Any] = SPEC["components"].get("examples", {})

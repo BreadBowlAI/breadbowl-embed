@@ -33,8 +33,8 @@ suite('contract agreement', () => {
   const spec = parse(raw.toString('utf8')) as Record<string, any>;
   const sha = createHash('sha256').update(raw).digest('hex');
   const ajv = new Ajv2020({ strict: false, validateFormats: false, validateSchema: false, allErrors: true });
-  ajv.addSchema(spec, 'urn:bb-embed:v2');
-  const validator = (pointer: string) => ajv.compile({ $ref: `urn:bb-embed:v2#${pointer}` });
+  ajv.addSchema(spec, 'urn:bb-embed:v1');
+  const validator = (pointer: string) => ajv.compile({ $ref: `urn:bb-embed:v1#${pointer}` });
   const check = (pointer: string, value: unknown): void => {
     const validate = validator(pointer);
     const ok = validate(value);
@@ -68,7 +68,10 @@ suite('contract agreement', () => {
       expect(SPEC_SHA256, 'run `pnpm run generate:types`').toBe(sha);
       expect(readFileSync(resolve(SPEC_PATH, '../../typescript/src/generated/openapi.ts'), 'utf8')).toContain(sha);
       expect(SPEC_VERSION).toBe(spec.info.version);
-      expect(SPEC_VERSION).toMatch(/^2\./);
+      // The legacy pre-release contract was also 1.3.0: this one has `rerank` and no `score`.
+      expect(SPEC_VERSION).toMatch(/^1\./);
+      expect(Object.keys(OPERATIONS)).toContain('rerank');
+      expect(Object.keys(OPERATIONS)).not.toContain('score');
     });
     it('both SDKs share byte-identical fixtures', () => {
       if (!existsSync(SIBLING_FIXTURE)) return;
@@ -207,9 +210,9 @@ suite('contract agreement', () => {
 
     it('requests with every option validate and exercise every property', async () => {
       const server = new MockServer().handle((req) => {
-        if (req.url.pathname === '/v2/encode') return { body: example('encode') };
-        if (req.url.pathname === '/v2/rerank') return { body: example('rerank') };
-        if (req.url.pathname === '/v2/indexes' && req.method === 'POST') return { status: 201, body: example('createIndex', 201) };
+        if (req.url.pathname === '/v1/encode') return { body: example('encode') };
+        if (req.url.pathname === '/v1/rerank') return { body: example('rerank') };
+        if (req.url.pathname === '/v1/indexes' && req.method === 'POST') return { status: 201, body: example('createIndex', 201) };
         if (req.url.pathname.endsWith('/search')) return { body: example('searchIndex') };
         return { body: completedOperation() };
       });
@@ -245,11 +248,11 @@ suite('contract agreement', () => {
       });
       await c.search('kb', { query: queryVectors({ routing, value, representation_id: REPRESENTATION_ID }), top_k: 3 });
       const byPath: Record<string, string> = {
-        '/v2/encode': 'EncodeRequest',
-        '/v2/rerank': 'RerankRequest',
-        '/v2/indexes': 'CreateIndexRequest',
-        '/v2/indexes/kb/documents': 'UpsertDocumentsRequest',
-        '/v2/indexes/kb/search': 'SearchRequest',
+        '/v1/encode': 'EncodeRequest',
+        '/v1/rerank': 'RerankRequest',
+        '/v1/indexes': 'CreateIndexRequest',
+        '/v1/indexes/kb/documents': 'UpsertDocumentsRequest',
+        '/v1/indexes/kb/search': 'SearchRequest',
       };
       for (const r of server.requests) check(`/components/schemas/${byPath[r.url.pathname]!}`, r.body);
       for (const [path, name] of Object.entries(byPath)) {
@@ -257,7 +260,7 @@ suite('contract agreement', () => {
         const sent = [...new Set(server.requests.filter((r) => r.url.pathname === path).flatMap((r) => Object.keys(r.body)))].sort();
         expect(sent, name).toEqual(props);
       }
-      const upserted = server.requests.find((r) => r.url.pathname === '/v2/indexes/kb/documents')!.body;
+      const upserted = server.requests.find((r) => r.url.pathname === '/v1/indexes/kb/documents')!.body;
       const chunkProps = Object.keys(resolvePointer('/components/schemas/PrecomputedChunk').properties as object).sort();
       expect(Object.keys(upserted.documents[1].chunks[0]).sort()).toEqual(chunkProps);
     });
@@ -276,15 +279,15 @@ suite('contract agreement', () => {
       await c.apiKeys.update('key_1', { name: 'k2', scopes: ['rerank'], rate_limits: { max_concurrent_requests: 2 } });
       await c.apiKeys.rotate('key_1');
       const schemas: [string, string, string][] = [
-        ['PATCH', '/v2/indexes/kb', 'UpdateIndexRequest'],
-        ['PUT', '/v2/indexes/kb/documents/d', 'PutDocumentRequest'],
-        ['PUT', '/v2/indexes/kb/documents/v', 'PutDocumentRequest'],
-        ['PATCH', '/v2/indexes/kb/documents/d', 'UpdateDocumentRequest'],
-        ['POST', '/v2/indexes/kb/documents/delete', 'DeleteDocumentsRequest'],
-        ['POST', '/v2/tokenize', 'TokenizeRequest'],
-        ['POST', '/v2/api-keys', 'CreateApiKeyRequest'],
-        ['PATCH', '/v2/api-keys/key_1', 'UpdateApiKeyRequest'],
-        ['POST', '/v2/api-keys/key_1/rotate', 'RotateApiKeyRequest'],
+        ['PATCH', '/v1/indexes/kb', 'UpdateIndexRequest'],
+        ['PUT', '/v1/indexes/kb/documents/d', 'PutDocumentRequest'],
+        ['PUT', '/v1/indexes/kb/documents/v', 'PutDocumentRequest'],
+        ['PATCH', '/v1/indexes/kb/documents/d', 'UpdateDocumentRequest'],
+        ['POST', '/v1/indexes/kb/documents/delete', 'DeleteDocumentsRequest'],
+        ['POST', '/v1/tokenize', 'TokenizeRequest'],
+        ['POST', '/v1/api-keys', 'CreateApiKeyRequest'],
+        ['PATCH', '/v1/api-keys/key_1', 'UpdateApiKeyRequest'],
+        ['POST', '/v1/api-keys/key_1/rotate', 'RotateApiKeyRequest'],
       ];
       for (const r of server.requests) {
         const match = schemas.find(([m, p]) => m === r.method && p === r.url.pathname);

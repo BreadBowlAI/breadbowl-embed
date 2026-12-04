@@ -130,7 +130,7 @@ def test_to_embeddings_fetches_the_model_once_per_client(
 ) -> None:
     api.add(encode_body(1)).add(MODEL).add(encode_body(1, "document"))
     client.encode("q", input_type="query").to_embeddings()
-    assert api.requests[1].path == f"/v2/models/{MODEL['id']}"
+    assert api.requests[1].path == f"/v1/models/{MODEL['id']}"
     client.encode("d", input_type="document").to_embeddings()
     assert len(api.requests) == 3
     assert [c["representation_id"] for c in fake_library.created] == [MODEL_REPRESENTATION_ID] * 2

@@ -113,8 +113,8 @@ def test_login_stores_the_key_privately_and_it_is_used(
     assert run(api, "--base-url", "https://staging.test", "login") == 0
     out, err = capsys.readouterr()
     assert "Logged in to" in out and SECRET not in out + err
-    assert api.last.headers["authorization"] == f"Bearer {SECRET}" and api.last.path == "/v2/organization"
-    assert str(api.last.raw_path) == "/v2/organization" and api.last.headers["host"] == "staging.test"
+    assert api.last.headers["authorization"] == f"Bearer {SECRET}" and api.last.path == "/v1/organization"
+    assert str(api.last.raw_path) == "/v1/organization" and api.last.headers["host"] == "staging.test"
     path = credentials_path()
     assert path.parent == _isolated_config / "breadbowl"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -314,9 +314,9 @@ class IngestServer:
         self.posts: list[list[str]] = []
 
     def __call__(self, req: Any) -> httpx.Response:
-        if req.path == "/v2/indexes/kb":
+        if req.path == "/v1/indexes/kb":
             return httpx.Response(200, json={**response_body("getIndex"), "id": INDEX_ID})
-        if req.path.startswith("/v2/models/"):
+        if req.path.startswith("/v1/models/"):
             return httpx.Response(200, json=response_body("getModel"))
         if req.method == "POST":
             ids = [d["doc_id"] for d in req.body["documents"]]

@@ -28,7 +28,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent.parent.parent
-SPEC_PATH = REPO_ROOT / "sdks" / "openapi" / "bb-embed.v2.yaml"
+SPEC_PATH = REPO_ROOT / "sdks" / "openapi" / "bb-embed.v1.yaml"
 OUT_PATH = HERE.parent / "src" / "breadbowl" / "_generated.py"
 
 METHODS = ("get", "post", "put", "patch", "delete")

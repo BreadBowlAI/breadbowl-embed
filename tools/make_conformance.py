@@ -169,7 +169,7 @@ def build_filters() -> dict:
     if len(set(names)) != len(names):
         raise SystemExit("filters: case names must be unique")
     return {
-        "$comment": "Conformance cases for metadata filters (bb-embed v2 Filter). Shared by the breadbowl-embed "
+        "$comment": "Conformance cases for metadata filters (bb-embed API Filter). Shared by the breadbowl-embed "
                     "library, the SDKs and the hosted service. `cases`: the ids of `records` each filter matches, "
                     "in record order. `invalid`: filters every implementation must reject; `path` locates the "
                     "offending part from the filter's root (object keys and array positions). Written by "
@@ -311,7 +311,7 @@ def build_chunking(model_source: str, revision: str | None) -> dict:
         invalid.append({"name": name, "chunking": config, "field": field})
     files = manifest["files"]
     return {
-        "$comment": "Conformance cases for chunking (bb-embed v2 ChunkingConfig, token_window). Shared by the "
+        "$comment": "Conformance cases for chunking (bb-embed API ChunkingConfig, token_window). Shared by the "
                     "breadbowl-embed library, the SDKs and the hosted service. Each case chunks texts[text] with "
                     "configs[config] (resolved in `chunking`) and the model's tokenizer; offsets are Unicode code "
                     "points, end-exclusive; chunk text is text[char_start:char_end]; token_count is the text's "

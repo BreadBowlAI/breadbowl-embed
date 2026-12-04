@@ -724,7 +724,7 @@ def test_contract_request_examples_are_what_the_sdk_sends(op_id: str, name: str,
 def test_path_parameters_are_one_escaped_segment(api: MockAPI, client: breadbowl.BreadBowl) -> None:
     api.add(response_body("getDocument"))
     client.indexes.documents.get("my index", "a/b?c#d%e")
-    assert api.last.raw_path == "/v2/indexes/my%20index/documents/a%2Fb%3Fc%23d%25e"
+    assert api.last.raw_path == "/v1/indexes/my%20index/documents/a%2Fb%3Fc%23d%25e"
 
 
 def test_types_module_exports_every_generated_detail_and_request_type() -> None:

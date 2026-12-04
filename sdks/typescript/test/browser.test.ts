@@ -47,7 +47,7 @@ describe('in a browser', () => {
     await c.usage.summary();
     expect(server.last.headers.get('authorization')).toBeNull();
     expect(server.last.headers.get('user-agent')).toBeNull();
-    expect(server.last.url.pathname).toBe('/bb/v2/usage');
+    expect(server.last.url.pathname).toBe('/bb/v1/usage');
   });
 
   it('allows a key only with dangerouslyAllowBrowser', () => {
@@ -118,7 +118,7 @@ describe('browser bundle', () => {
     const done = completedOperation({ counts: { ...completedOperation().counts, upserted: 2, failed: 0 }, items: [] });
     const server = new MockServer().handle((req) => {
       if (req.url.pathname.includes('/documents')) return { body: done };
-      if (req.url.pathname === '/bb/v2/usage') return { body: example('getUsage') };
+      if (req.url.pathname === '/bb/v1/usage') return { body: example('getUsage') };
       return { status: 404, body: { error: { code: 'not_found', message: 'nope' } } };
     });
     const sdk = load({ webCrypto, float16Array, fetch: server.fetch });

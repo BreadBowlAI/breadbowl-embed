@@ -1,6 +1,6 @@
 # @breadbowl/embed
 
-TypeScript client for the BreadBowl Embed v2 API: encoding, reranking, managed indexes, search,
+TypeScript client for the BreadBowl Embed API: encoding, reranking, managed indexes, search,
 background operations and bulk ingestion, including the model's raw data:
 
 - routing and value slots
@@ -32,9 +32,10 @@ pnpm install && pnpm run build && npm pack     # writes breadbowl-embed-0.2.0.tg
 npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-embed-0.2.0.tgz
 ```
 
-**Version 0.2.0 targets the v2 API**
-([`sdks/openapi/bb-embed.v2.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v2.yaml)):
-every path starts with `/v2`. It does not talk to v1 deployments; use 0.1.x for those.
+**Version 0.2.0 targets the hosted API of release 1.3**
+([`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml),
+`info.version` 1.3.0, paths under `/v1`). It does not talk to the legacy pre-release deployment,
+which 0.1.x was built for.
 
 > [!WARNING]
 > **Never put an account API key in a browser bundle.** Anyone who opens the page can read it and
@@ -493,7 +494,7 @@ Pass `fetch` to use a custom implementation (proxies, tests, instrumentation).
 In a browser, send requests to your own server, which adds the key:
 
 ```ts
-const client = new BreadBowl({ apiKey: null, baseURL: '/api/bb' }); // your proxy forwards /api/bb/v2/...
+const client = new BreadBowl({ apiKey: null, baseURL: '/api/bb' }); // your proxy forwards /api/bb/v1/...
 ```
 
 With `apiKey: null` no `Authorization` header is sent. The main entry point uses only web APIs
@@ -507,7 +508,7 @@ there.
 
 The package has its own lockfile (`pnpm-lock.yaml`); use pnpm (the version is pinned in
 `packageManager`) and Node.js 22.12 or newer for the development tools (the published package
-itself runs on Node 18+). The OpenAPI contract is `../openapi/bb-embed.v2.yaml`
+itself runs on Node 18+). The OpenAPI contract is `../openapi/bb-embed.v1.yaml`
 (`sdks/openapi/` in the repository), shared with the Python SDK in `../python`. From this
 directory (`sdks/typescript`):
 

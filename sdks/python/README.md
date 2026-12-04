@@ -5,7 +5,7 @@ reranking, managed indexes, bulk ingestion and search. The model is open, so the
 its raw data (routing and value slots, slot→token attention, tokens with character offsets) and
 accepts vectors you computed yourself. This SDK decodes that data and moves it in both directions.
 
-- Sync `BreadBowl` and async `AsyncBreadBowl` clients for every operation of the v2 contract
+- Sync `BreadBowl` and async `AsyncBreadBowl` clients for every operation of the API contract
 - `ingest()`: any number of documents from an iterable or a JSONL file, batched, concurrent,
   resumable
 - Operations (`202 Accepted`) with `wait=` on the request and `Operation.wait()` afterwards
@@ -33,9 +33,10 @@ pip install "breadbowl[embed] @ git+..."   # the library bridge (pulls in torch)
 Once the package is published on PyPI: `pip install breadbowl` (or `"breadbowl[numpy]"`,
 `"breadbowl[embed]"`). Python 3.12 or newer.
 
-**Version 0.2.0 targets the v2 API only**
-([`sdks/openapi/bb-embed.v2.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v2.yaml),
-`info.version` 2.0.0, paths under `/v2`). It does not talk to v1 deployments; use 0.1.x for those.
+**Version 0.2.0 targets the hosted API of release 1.3**
+([`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml),
+`info.version` 1.3.0, paths under `/v1`). It does not talk to the legacy pre-release deployment,
+which 0.1.x was built for.
 See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Quickstart
@@ -182,7 +183,7 @@ op.raise_for_failures()  # OperationFailedError if the operation or any item fai
 - `wait=N` on the call itself (`upsert(..., wait=30)`) sends `Prefer: wait=N` (0–60 s). If the
   operation finishes in time the answer is `200` with the final operation, otherwise `202` with
   its current state; `op.meta.preference_applied` tells which.
-- `Operation.wait(timeout=None, poll_interval=None)` long-polls `GET /v2/operations/{id}` with
+- `Operation.wait(timeout=None, poll_interval=None)` long-polls `GET /v1/operations/{id}` with
   `Prefer: wait`; with `poll_interval` it polls at that interval instead. `Retry-After` is always
   honoured. On timeout the operation keeps running on the server.
 - `client.operations.wait(op_or_id)`, `.get(id, wait=10)`, `.cancel(id)` and
@@ -416,7 +417,7 @@ failed), `6` timed out waiting, `7` connection error, `130` interrupted.
 
 ## Development
 
-The HTTP surface is defined by the OpenAPI contract `../openapi/bb-embed.v2.yaml`, shared with
+The HTTP surface is defined by the OpenAPI contract `../openapi/bb-embed.v1.yaml`, shared with
 the TypeScript SDK in `../typescript`. From this directory (`sdks/python`):
 
 ```bash

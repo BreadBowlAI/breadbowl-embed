@@ -92,7 +92,7 @@ def test_list_filters_are_sent(api: MockAPI, client: BreadBowl) -> None:
     list(client.indexes.documents.list("kb", doc_id_prefix="a/"))
     assert api.requests[0].params == {"name": "kb"}
     assert api.requests[1].params == {"index": "kb", "status": "failed"}
-    assert api.requests[2].path == f"/v2/operations/{OPERATION_ID}/items"
+    assert api.requests[2].path == f"/v1/operations/{OPERATION_ID}/items"
     assert api.requests[3].params == {"doc_id_prefix": "a/"}
 
 

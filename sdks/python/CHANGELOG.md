@@ -2,9 +2,10 @@
 
 ## 0.2.0
 
-**Breaking: targets the v2 API only** (`sdks/openapi/bb-embed.v2.yaml`, `info.version` 2.0.0,
-paths under `/v2`). 0.2.0 cannot talk to v1 deployments; stay on 0.1.x for those. Most v1 calls
-changed shape, so code written for 0.1 needs updating.
+**Breaking: targets the hosted API of release 1.3** (`sdks/openapi/bb-embed.v1.yaml`,
+`info.version` 1.3.0, paths under `/v1`). It replaces the pre-release API that 0.1.x was built
+for: the paths still start with `/v1`, but most calls changed shape, so code written for 0.1 needs
+updating, and 0.2.0 does not work against the legacy deployment.
 
 ### Removed or replaced (from 0.1)
 
@@ -14,15 +15,15 @@ changed shape, so code written for 0.1 needs updating.
   results; `upsert_batched()`, `BatchUpsertError` and `upsert_timeout` are replaced by
   `ingest()`.
 - `encode(return_=...)` is now `encode(include=...)`; `usage.get()` is now `usage.summary()`.
-- Error classes follow the v2 error codes: `TenantSuspendedError` → `OrganizationSuspendedError`;
+- Error classes follow the new error codes: `TenantSuspendedError` → `OrganizationSuspendedError`;
   `IndexNotReadyError`, `ModelRevisionUnavailableError`, `RepresentationUnavailableError`,
   `DocumentLimitExceededError`, `ChunkLimitExceededError` and `IndexChunkLimitExceededError` are
-  gone (the v2 contract has no such codes).
+  gone (the contract has no such codes).
 - `Tensor.from_list()` encodes float16 by default (the contract's default dtype).
 
 ### Added
 
-- Every v2 operation, sync (`BreadBowl`) and async (`AsyncBreadBowl`): `models`, `encode`,
+- Every operation, sync (`BreadBowl`) and async (`AsyncBreadBowl`): `models`, `encode`,
   `rerank`, `tokenize`, `indexes` (create, list, get, update, delete; by id or name),
   `indexes.documents` (upsert, upsert_vectors, put, get with `include`, list with
   `doc_id_prefix`, metadata update with merge/replace/remove, delete, delete many by ids or
@@ -44,7 +45,7 @@ changed shape, so code written for 0.1 needs updating.
   (mode 0600); the clients fall back to it after the arguments and the environment.
 - `BREADBOWL_BASE_URL`; per-call `timeout`, `max_retries`, `extra_headers` and `request_id`
   (`x-request-id`).
-- Error classes for every v2 code, including `QueueFullError`, `QuotaExceededError`,
+- Error classes for every error code, including `QueueFullError`, `QuotaExceededError`,
   `RepresentationMismatchError`, `InvalidVectorsError`, `ModelRetiredError` (410),
   `ModelDeprecatedError`, `OperationFinishedError`, `ApiKeyRevokedError` and
   `ScopeNotGrantableError`, with typed `details`. `ModelDeprecationWarning` for responses with
@@ -66,8 +67,8 @@ changed shape, so code written for 0.1 needs updating.
 
 ## 0.1.0
 
-First release, built against the bb-embed v1.3 public contract (`sdks/openapi/bb-embed.v1.yaml`,
-OpenAPI `info.version` 1.3.0). 0.1.0 targets the v1.3 API only.
+First release, built against the pre-release hosted API that the legacy deployment serves (its
+contract was then `sdks/openapi/bb-embed.v1.yaml`, OpenAPI `info.version` 1.3.0). 0.2.0 replaces it.
 
 - Sync `BreadBowl` and async `AsyncBreadBowl` clients for all 15 public operations:
   - `health.live` and `health.ready`

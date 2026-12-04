@@ -1,5 +1,5 @@
 {
-  "$comment": "Conformance cases for representation ids (bb-embed v2 Representation.id). Shared by the breadbowl-embed library, the SDKs and the hosted service; every implementation must reproduce `canonical_json` and `id` from `fields` exactly. model_representation_id of the real cases is the library's BreadBowl.representation_id = sha256(canonical_json({model: release_id, compute_dtype})) for release b1f90b86d0bd3931a5c09193c43a460d05717b3702c6868ffa835b4154a27088.",
+  "$comment": "Conformance cases for representation ids (bb-embed API Representation.id). Shared by the breadbowl-embed library, the SDKs and the hosted service; every implementation must reproduce `canonical_json` and `id` from `fields` exactly. model_representation_id of the real cases is the library's BreadBowl.representation_id = sha256(canonical_json({model: release_id, compute_dtype})) for release b1f90b86d0bd3931a5c09193c43a460d05717b3702c6868ffa835b4154a27088.",
   "version": 1,
   "release_id": "b1f90b86d0bd3931a5c09193c43a460d05717b3702c6868ffa835b4154a27088",
   "cases": [

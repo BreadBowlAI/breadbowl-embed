@@ -19,7 +19,7 @@ const DOCS = [
   { doc_id: 'doc-1', text: 'Keys rotate.' },
   { doc_id: 'doc-2', text: 'Refunds.', metadata: { year: 'x' } },
 ];
-const LOCATION = { Location: `/v2/operations/${OP_ID}` };
+const LOCATION = { Location: `/v1/operations/${OP_ID}` };
 
 /** A client whose clock moves only when it sleeps or the server holds a long-poll. */
 function clocked(server: MockServer): { client: BreadBowl; now: () => number } {
@@ -109,9 +109,9 @@ describe('operations.wait', () => {
     expect(done.status).toBe('completed');
     expect(server.sleeps).toEqual([2000]); // the held poll needs no pause after it
     expect(server.requests.map((r) => `${r.method} ${r.url.pathname} ${preferOf(r)}`)).toEqual([
-      'POST /v2/indexes/kb/documents null',
-      `GET /v2/operations/${OP_ID} wait=60`,
-      `GET /v2/operations/${OP_ID} wait=60`,
+      'POST /v1/indexes/kb/documents null',
+      `GET /v1/operations/${OP_ID} wait=60`,
+      `GET /v1/operations/${OP_ID} wait=60`,
     ]);
   });
 

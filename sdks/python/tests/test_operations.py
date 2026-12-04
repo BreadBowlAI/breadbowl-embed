@@ -16,7 +16,7 @@ from breadbowl import (
 from tests.conftest import INDEX_ID, OPERATION_ID, MockAPI, error_body, item_body, operation_body, page_body
 
 DOCS = [{"doc_id": "a", "text": "x"}]
-ACCEPTED = {"Location": f"/v2/operations/{OPERATION_ID}", "Retry-After": "2"}
+ACCEPTED = {"Location": f"/v1/operations/{OPERATION_ID}", "Retry-After": "2"}
 
 
 def test_without_wait_a_202_operation_is_returned(api: MockAPI, client: BreadBowl) -> None:
@@ -25,7 +25,7 @@ def test_without_wait_a_202_operation_is_returned(api: MockAPI, client: BreadBow
     assert isinstance(op, Operation) and op.status == "queued" and not op.done
     assert "prefer" not in api.last.headers
     assert op.meta is not None and op.meta.status_code == 202
-    assert op.meta.location == f"/v2/operations/{OPERATION_ID}" and op.meta.retry_after == 2.0
+    assert op.meta.location == f"/v1/operations/{OPERATION_ID}" and op.meta.retry_after == 2.0
 
 
 def test_wait_sends_prefer_and_a_finished_operation_is_200(api: MockAPI, client: BreadBowl) -> None:
@@ -145,7 +145,7 @@ def test_refresh_and_cancel(api: MockAPI, client: BreadBowl) -> None:
     op = client.indexes.documents.upsert(INDEX_ID, DOCS)
     assert op.refresh().status == "running"
     cancelled = op.cancel()
-    assert api.last.path == f"/v2/operations/{OPERATION_ID}/cancel" and api.last.method == "POST"
+    assert api.last.path == f"/v1/operations/{OPERATION_ID}/cancel" and api.last.method == "POST"
     assert "idempotency-key" in api.last.headers
     assert cancelled.status == "cancelled" and cancelled.counts.cancelled == 7 and cancelled.cancel_requested
 
@@ -221,13 +221,13 @@ def test_index_handle(api: MockAPI, client: BreadBowl) -> None:
     handle = client.index("support-articles")
     api.add(response_body("searchIndex"))
     handle.search("q", top_k=3)
-    assert api.last.path == "/v2/indexes/support-articles/search" and api.last.body == {
+    assert api.last.path == "/v1/indexes/support-articles/search" and api.last.body == {
         "query": "q",
         "top_k": 3,
     }
     api.add(operation_body("queued"), 202)
     handle.upsert(DOCS)
-    assert api.last.path == "/v2/indexes/support-articles/documents"
+    assert api.last.path == "/v1/indexes/support-articles/documents"
     api.add(page_body([]))
     list(handle.operations())
     assert api.last.params == {"index": "support-articles"}

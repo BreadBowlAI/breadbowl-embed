@@ -2,13 +2,14 @@
 
 ## 0.2.0
 
-**Breaking: targets the v2 API** (`sdks/openapi/bb-embed.v2.yaml`); every path starts with
-`/v2`. 0.2.0 does not work with v1 deployments, and 0.1.x does not work with v2 ones. Upgrade
-the client and the server together.
+**Breaking: targets the hosted API of release 1.3** (`sdks/openapi/bb-embed.v1.yaml`,
+`info.version` 1.3.0). It replaces the pre-release API that 0.1.x was built for: both use `/v1`
+paths, but the shapes differ, so 0.2.0 does not work against the legacy deployment and 0.1.x does
+not work against the new one. Upgrade the client and the server together.
 
 Added:
 
-- Resources for the whole v2 API: `models` (list, get), `encode`, `rerank`, `tokenize`,
+- Resources for the whole API: `models` (list, get), `encode`, `rerank`, `tokenize`,
   `indexes` (create, list, get, update, delete; by id or name), `indexes.documents` (upsert, put,
   get with `include`, list with `docIdPrefix`, update with merge, replace or remove, delete,
   deleteMany by ids or filter), `search`, `operations` (list, get, listItems, cancel, wait),
@@ -31,7 +32,7 @@ Added:
   and decoded tensors, and defaults to float16 base64. `DecodedTensor.rows()` and `toTensor()`.
 - float16 uses the runtime's `Float16Array` when there is one; the portable codec is unchanged
   and gives identical results.
-- Error classes for the v2 codes: `OrganizationSuspendedError`, `GoneError`,
+- Error classes for the new codes: `OrganizationSuspendedError`, `GoneError`,
   `ModelRetiredError`, `ModelUnavailableError`, `OperationFinishedError`, `ApiKeyRevokedError`,
   `ModelDeprecatedError`, `UnsupportedByModelError`, `RepresentationMismatchError`,
   `InvalidVectorsError`, `QuotaExceededError`, `ScopeNotGrantableError` and `QueueFullError`,
@@ -57,13 +58,13 @@ Removed:
 - `upsertTimeoutMs`: upserts return an operation at once.
 - The v1-only errors `IndexNotReadyError`, `ModelRevisionUnavailableError`,
   `RepresentationUnavailableError`, `DocumentLimitExceededError`, `ChunkLimitExceededError` and
-  `IndexChunkLimitExceededError` (v2 reports limits as `QuotaExceededError`), and the
+  `IndexChunkLimitExceededError` (limits are now reported as `QuotaExceededError`), and the
   `index_not_ready` retry.
 
 ## 0.1.0
 
-First release, built against the bb-embed v1.3 public contract (`sdks/openapi/bb-embed.v1.yaml`,
-OpenAPI `info.version` 1.3.0). 0.1.0 targets the v1.3 API only.
+First release, built against the pre-release hosted API that the legacy deployment serves (its
+contract was then `sdks/openapi/bb-embed.v1.yaml`, OpenAPI `info.version` 1.3.0). 0.2.0 replaces it.
 
 - `BreadBowl` client for all 15 public operations:
   - `health.live` and `health.ready`

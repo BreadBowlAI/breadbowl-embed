@@ -5,7 +5,7 @@ import { APIUserAbortError, BreadBowl, type ClientOptions, type FetchLike } from
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(here, '../../..');
-export const SPEC_PATH = resolve(REPO_ROOT, 'sdks/openapi/bb-embed.v2.yaml');
+export const SPEC_PATH = resolve(REPO_ROOT, 'sdks/openapi/bb-embed.v1.yaml');
 export const FIXTURE_PATH = resolve(here, 'fixtures/contract.json');
 export const SIBLING_FIXTURE = resolve(REPO_ROOT, 'sdks/python/tests/fixtures/contract.json');
 export const HAS_SPEC = existsSync(SPEC_PATH);

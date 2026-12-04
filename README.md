@@ -15,10 +15,10 @@ This repository contains the model implementation and local research tools, and 
 | Package | Use it to | Where |
 |---|---|---|
 | `breadbowl-embed` (Python, `import breadbowl_embed`) | Run the model yourself: encode, score, index and search locally with PyTorch. The rest of this README is about this package. | repository root ([`src/breadbowl_embed`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/src/breadbowl_embed)) |
-| `breadbowl` (Python, `import breadbowl`) | Call the hosted BreadBowl Embed API (`bb-embed` v2) over HTTP. Depends only on `httpx`; no model, no PyTorch. | [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) |
+| `breadbowl` (Python, `import breadbowl`) | Call the hosted BreadBowl Embed API (`bb-embed`, release 1.3) over HTTP. Depends only on `httpx`; no model, no PyTorch. | [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) |
 | `@breadbowl/embed` (TypeScript/JavaScript) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
 
-The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v2.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v2.yaml). Each SDK's README has its install and test commands.
+The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). Each SDK's README has its install and test commands.
 
 ## Install
 
@@ -113,7 +113,7 @@ Storage: `float32` keeps 32,768 bytes of slots per passage, `float16` 16,384, `i
 
 ## Split, filter and update like the hosted API
 
-The library and the hosted API (`bb-embed` v2) share one representation, one chunker and one filter language, so code and vectors move between them. Load the model in bfloat16, as the service does, and the representation id is the one the API reports:
+The library and the hosted API (`bb-embed`, release 1.3) share one representation, one chunker and one filter language, so code and vectors move between them. Load the model in bfloat16, as the service does, and the representation id is the one the API reports:
 
 ```python
 from breadbowl_embed import BreadBowl, BreadBowlTokenizer, ChunkingConfig, Representation
