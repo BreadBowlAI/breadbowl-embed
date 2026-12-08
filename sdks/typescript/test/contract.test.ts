@@ -116,7 +116,12 @@ suite('contract agreement', () => {
       if (s.examples?.length) return s.examples[0];
       if (s.const !== undefined) return s.const;
       const type = Array.isArray(s.type) ? s.type[0] : s.type;
-      if (type === 'string') return s.format === 'date-time' ? '2027-01-01T00:00:00Z' : 'x';
+      if (type === 'string') {
+        if (s.format === 'date-time') return '2027-01-01T00:00:00Z';
+        // A numeric string (such as a decimal amount) when 'x' does not fit the pattern.
+        if (s.pattern && !new RegExp(s.pattern, 'u').test('x') && new RegExp(s.pattern, 'u').test('0')) return '0';
+        return 'x';
+      }
       if (type === 'integer' || type === 'number') return 3;
       if (type === 'array') return [sample(s.items)];
       if (type === 'object') return Object.fromEntries(Object.entries(s.properties ?? {}).map(([k, v]) => [k, sample(v)]));

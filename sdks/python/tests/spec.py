@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from functools import cache
 from typing import Any
 
@@ -123,7 +124,10 @@ def sample(schema: dict[str, Any], *, use_examples: bool = True) -> Any:
             return "0"
         if "A-Za-z0-9+/" in pattern:
             return ""
-        return "x" * max(1, schema.get("minLength", 1))
+        text = "x" * max(1, schema.get("minLength", 1))
+        if pattern and not re.search(pattern, text) and re.search(pattern, "0"):
+            return "0"  # a numeric string, such as a decimal amount
+        return text
     if kind == "integer":
         return max(schema.get("minimum", 1), 1) if schema.get("maximum", 1) >= 1 else schema["minimum"]
     if kind == "number":

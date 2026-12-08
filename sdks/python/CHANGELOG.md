@@ -50,6 +50,11 @@ updating, and 0.2.0 does not work against the legacy deployment.
   `ModelDeprecatedError`, `OperationFinishedError`, `ApiKeyRevokedError` and
   `ScopeNotGrantableError`, with typed `details`. `ModelDeprecationWarning` for responses with
   `Deprecation`/`Sunset` headers.
+- 402 `insufficient_credit` (contract sync): `encode`, `rerank`, document upserts (`upsert`,
+  `put`) and `search` answer 402 when the organization's prepaid credit is used up. It raises
+  `InsufficientCreditError` (a new `PaymentRequiredError` status class) with
+  `balance_usd`, and `breadbowl.types` gains `InsufficientCreditDetails`. It is never retried;
+  operation items can also fail with this code.
 - `ResponseMeta` gains `location`, `retry_after`, `preference_applied`, `deprecation` and
   `sunset`.
 - Tensors: `Tensor.from_array()` encodes numpy arrays, torch tensors and lists (float16

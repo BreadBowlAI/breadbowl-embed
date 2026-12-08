@@ -37,6 +37,10 @@ Added:
   `ModelDeprecatedError`, `UnsupportedByModelError`, `RepresentationMismatchError`,
   `InvalidVectorsError`, `QuotaExceededError`, `ScopeNotGrantableError` and `QueueFullError`,
   with typed getters for their details.
+- 402 `insufficient_credit` (contract sync): `encode`, `rerank`, document upserts (`upsert`,
+  `put`) and `search` answer 402 when the organization's prepaid credit is used up. It throws
+  `InsufficientCreditError` (a new `PaymentRequiredError` status class) with `balanceUsd`. It
+  is never retried; operation items can also fail with this code.
 - `queue_full` (429) is retried, honouring `Retry-After`.
 - `canonicalJson` and `sha256Hex`.
 

@@ -60,6 +60,7 @@ info:
     | --- | --- | --- |
     | 400 | `bad_request` | No |
     | 401 | `authentication_failed`, `api_key_expired` | No |
+    | 402 | `insufficient_credit` | No: the organization's prepaid credit is used up; add credit, then retry |
     | 403 | `organization_suspended`, `insufficient_scope` | No |
     | 404 | `not_found` | No |
     | 409 | `index_name_conflict`, `model_unavailable`, `operation_finished`, `api_key_revoked`, `idempotency_request_in_progress` | Only `idempotency_request_in_progress`, after `Retry-After` |
@@ -340,6 +341,7 @@ paths:
         '413': [payload_too_large]
         '415': [unsupported_media_type]
         '422': [validation_error, unsupported_model, unsupported_by_model, attention_limit_exceeded]
+        '402': [insufficient_credit]
         '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
         '500': [internal_error]
         '503': [service_unavailable]
@@ -377,6 +379,7 @@ paths:
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '402': {$ref: '#/components/responses/PaymentRequired'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -391,6 +394,7 @@ paths:
         '413': [payload_too_large]
         '415': [unsupported_media_type]
         '422': [validation_error, unsupported_model, unsupported_by_model, attention_limit_exceeded]
+        '402': [insufficient_credit]
         '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
         '500': [internal_error]
         '503': [service_unavailable]
@@ -428,6 +432,7 @@ paths:
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '402': {$ref: '#/components/responses/PaymentRequired'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -697,6 +702,7 @@ paths:
         '413': [payload_too_large]
         '415': [unsupported_media_type]
         '422': [validation_error, idempotency_key_reused, representation_mismatch, invalid_vectors, quota_exceeded]
+        '402': [insufficient_credit]
         '429': [rate_limit_exceeded, concurrency_limit_exceeded, usage_limit_exceeded, queue_full]
         '500': [internal_error]
         '503': [service_unavailable]
@@ -754,6 +760,7 @@ paths:
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '402': {$ref: '#/components/responses/PaymentRequired'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -869,6 +876,7 @@ paths:
         '413': [payload_too_large]
         '415': [unsupported_media_type]
         '422': [validation_error, idempotency_key_reused, representation_mismatch, invalid_vectors, quota_exceeded]
+        '402': [insufficient_credit]
         '429': [rate_limit_exceeded, concurrency_limit_exceeded, usage_limit_exceeded, queue_full]
         '500': [internal_error]
         '503': [service_unavailable]
@@ -920,6 +928,7 @@ paths:
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '402': {$ref: '#/components/responses/PaymentRequired'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -1058,6 +1067,7 @@ paths:
         '415': [unsupported_media_type]
         '422': [validation_error, unsupported_filter, attention_limit_exceeded, representation_mismatch,
           invalid_vectors]
+        '402': [insufficient_credit]
         '429': [usage_limit_exceeded, rate_limit_exceeded, concurrency_limit_exceeded]
         '500': [internal_error]
         '503': [service_unavailable]
@@ -1096,6 +1106,7 @@ paths:
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/UnprocessableEntity'}
+        '402': {$ref: '#/components/responses/PaymentRequired'}
         '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
         '503': {$ref: '#/components/responses/ServiceUnavailable'}
@@ -2017,6 +2028,24 @@ components:
                 - path: [top_k]
                   code: too_big
                   message: must be <= 100
+    PaymentRequired:
+      description: >-
+        `insufficient_credit`: the organization pays from prepaid credit and its balance is
+        used up. Add credit in the console, then send the request again. Reading, listing and
+        deleting keep working.
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/RequestId'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: insufficient_credit
+              message: The organization's credit is used up. Add credit in the console to continue.
+              details:
+                balance_usd: '-0.000412'
     TooManyRequests:
       description: >-
         `rate_limit_exceeded` and `concurrency_limit_exceeded`: retry after `Retry-After`.
@@ -2111,6 +2140,7 @@ components:
             - $ref: '#/components/schemas/ScopeNotGrantableDetails'
             - $ref: '#/components/schemas/OperationFinishedDetails'
             - $ref: '#/components/schemas/UsageLimitDetails'
+            - $ref: '#/components/schemas/InsufficientCreditDetails'
             - $ref: '#/components/schemas/QueueFullDetails'
       x-error-details:
         insufficient_scope: InsufficientScopeDetails
@@ -2129,6 +2159,7 @@ components:
         scope_not_grantable: ScopeNotGrantableDetails
         operation_finished: OperationFinishedDetails
         usage_limit_exceeded: UsageLimitDetails
+        insufficient_credit: InsufficientCreditDetails
         queue_full: QueueFullDetails
     ValidationIssue:
       type: object
@@ -2301,6 +2332,14 @@ components:
         period_end:
           type: string
           format: date-time
+    InsufficientCreditDetails:
+      type: object
+      required: [balance_usd]
+      properties:
+        balance_usd:
+          type: string
+          pattern: '^-?\d+(\.\d{1,9})?$'
+          description: The credit balance in US dollars; zero or slightly below.
     QueueFullDetails:
       type: object
       required: [pending_items, limit]
@@ -3897,7 +3936,7 @@ components:
             document again: `encoding_failed` (the model worker was unavailable),
             `storage_failed` (the vector store was unavailable), `internal_error`. Not
             retryable as sent: `document_empty` (no text to encode), `document_invalid` (the
-            model refused the text), `quota_exceeded`, `usage_limit_exceeded`,
+            model refused the text), `quota_exceeded`, `usage_limit_exceeded`, `insufficient_credit`,
             `model_unavailable` (the index's model is no longer served), `index_deleted`,
             `cancelled`, `payload_unavailable` (the queued document could not be read). New
             codes may appear.

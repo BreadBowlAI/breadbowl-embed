@@ -9,6 +9,7 @@ const EXPECTED: Record<string, string> = {
   bad_request: 'BadRequestError',
   authentication_failed: 'AuthenticationError',
   api_key_expired: 'ApiKeyExpiredError',
+  insufficient_credit: 'InsufficientCreditError',
   organization_suspended: 'OrganizationSuspendedError',
   insufficient_scope: 'InsufficientScopeError',
   not_found: 'NotFoundError',
@@ -44,6 +45,7 @@ const EXPECTED: Record<string, string> = {
 const BASE: Record<number, string> = {
   400: 'BadRequestError',
   401: 'AuthenticationError',
+  402: 'PaymentRequiredError',
   403: 'PermissionDeniedError',
   404: 'NotFoundError',
   409: 'ConflictError',

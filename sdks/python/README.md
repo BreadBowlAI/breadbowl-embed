@@ -285,6 +285,7 @@ except RequestValidationError as e:
 | --- | --- |
 | 400 | `BadRequestError` |
 | 401 | `AuthenticationError` (`ApiKeyExpiredError`) |
+| 402 | `PaymentRequiredError` (`InsufficientCreditError`) |
 | 403 | `PermissionDeniedError` (`OrganizationSuspendedError`, `InsufficientScopeError`) |
 | 404 | `NotFoundError` |
 | 409 | `ConflictError` (`IdempotencyRequestInProgressError`, `IndexNameConflictError`, `ModelUnavailableError`, `OperationFinishedError`, `ApiKeyRevokedError`) |
@@ -302,14 +303,16 @@ An unknown `code` maps to the class of its status. Without an HTTP response the 
 `details` has a fixed shape per code (the contract's `x-error-details`): `err.details_for(code)`
 returns it when the code matches, `breadbowl.types` has a `TypedDict` per shape, and the specific
 classes have typed properties (`InsufficientScopeError.required_scope`,
-`IndexNameConflictError.index_id`, `QueueFullError.pending_items`, ...).
+`IndexNameConflictError.index_id`, `QueueFullError.pending_items`,
+`InsufficientCreditError.balance_usd`, ...).
 
 ## Retries, idempotency and timeouts
 
 - `max_retries=2` (3 attempts); exponential backoff with jitter (0.5 s doubling, at most 8 s).
 - Retried: 429 except `usage_limit_exceeded`, 500/502/503/504, 409
   `idempotency_request_in_progress`, timeouts and connection failures. The health probes are not
-  retried.
+  retried. 402 `insufficient_credit` is never retried: add credit in the console, then send the
+  request again.
 - `Retry-After` is honoured; one longer than `max_retry_wait` (60 s) is raised instead.
 - Every mutation sends an `Idempotency-Key` (a fresh UUID, or `idempotency_key=` if you pass
   one) and reuses it on every retry, so a retried write is applied once. `ingest()` derives its

@@ -6,6 +6,7 @@ import {
   APIUserAbortError,
   ConcurrencyLimitExceededError,
   IdempotencyKeyReusedError,
+  InsufficientCreditError,
   InternalServerError,
   QueueFullError,
   RateLimitExceededError,
@@ -77,6 +78,16 @@ describe('what is retried', () => {
     const err = await makeClient(server).encode(QUERY).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UsageLimitExceededError);
     expect((err as UsageLimitExceededError).retryAfter).toBe(86400);
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('insufficient_credit (402) is not retried', async () => {
+    const body = errorBody('insufficient_credit'); // the contract's example
+    const server = new MockServer().add(body, 402);
+    const err = await makeClient(server).encode(QUERY).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(InsufficientCreditError);
+    expect((err as InsufficientCreditError).status).toBe(402);
+    expect((err as InsufficientCreditError).balanceUsd).toBe((body.error.details as { balance_usd: string }).balance_usd);
     expect(server.requests).toHaveLength(1);
   });
 

@@ -423,6 +423,7 @@ Non-2xx responses throw `APIStatusError` subclasses. Each one carries `status`, 
 
 - 400 `BadRequestError`
 - 401 `AuthenticationError` (`ApiKeyExpiredError`)
+- 402 `PaymentRequiredError` (`InsufficientCreditError`)
 - 403 `PermissionDeniedError` (`OrganizationSuspendedError`, `InsufficientScopeError`)
 - 404 `NotFoundError`
 - 409 `ConflictError` (`IndexNameConflictError`, `ModelUnavailableError`, `OperationFinishedError`, `ApiKeyRevokedError`, `IdempotencyRequestInProgressError`)
@@ -455,8 +456,8 @@ try {
 `ErrorDetailsByCode`. `err.detailsFor('quota_exceeded')?.limit` is typed, and the specific classes
 have getters, for example `InsufficientScopeError.requiredScope`, `IndexNameConflictError.indexId`,
 `ModelUnavailableError.reason`, `ModelRetiredError.replacement`,
-`RepresentationMismatchError.expected` and `.received`, `QueueFullError.pendingItems` and
-`UsageLimitExceededError.periodEnd`.
+`RepresentationMismatchError.expected` and `.received`, `QueueFullError.pendingItems`,
+`UsageLimitExceededError.periodEnd` and `InsufficientCreditError.balanceUsd`.
 
 ## Retries, idempotency, timeouts
 
@@ -473,6 +474,9 @@ Every operation except the health probes is retried on:
 - 500, 502, 503 and 504
 - 409 `idempotency_request_in_progress`
 - timeouts and network errors
+
+402 `insufficient_credit` is never retried: add credit in the console, then send the request
+again.
 
 Every write carries an `Idempotency-Key` (a UUID unless you pass your own) and reuses it on every
 retry, so a retried write is applied once. The read-only POSTs (`encode`, `rerank`, `tokenize`,

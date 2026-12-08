@@ -10,6 +10,7 @@ from breadbowl import (
     APITimeoutError,
     AsyncBreadBowl,
     BreadBowl,
+    InsufficientCreditError,
     InternalServerError,
     QueueFullError,
     RateLimitExceededError,
@@ -53,6 +54,16 @@ def test_usage_limit_is_not_retried(api: MockAPI, client: BreadBowl) -> None:
     with pytest.raises(UsageLimitExceededError) as info:
         client.encode("q", input_type="query")
     assert info.value.retry_after == 86400 and api.sleeps == [] and len(api.requests) == 1
+
+
+def test_insufficient_credit_is_not_retried(api: MockAPI, client: BreadBowl) -> None:
+    body = error_body("insufficient_credit")  # the contract's example
+    api.add(body, 402)
+    with pytest.raises(InsufficientCreditError) as info:
+        client.encode("q", input_type="query")
+    assert info.value.status_code == 402
+    assert info.value.balance_usd == body["error"]["details"]["balance_usd"]
+    assert api.sleeps == [] and len(api.requests) == 1
 
 
 def test_retry_after_longer_than_max_retry_wait_is_raised(api: MockAPI, client: BreadBowl) -> None:

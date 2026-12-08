@@ -26,6 +26,8 @@ __all__ = [
     "BadRequestError",
     "AuthenticationError",
     "ApiKeyExpiredError",
+    "PaymentRequiredError",
+    "InsufficientCreditError",
     "PermissionDeniedError",
     "OrganizationSuspendedError",
     "InsufficientScopeError",
@@ -168,6 +170,21 @@ class AuthenticationError(APIStatusError):
 
 class ApiKeyExpiredError(AuthenticationError):
     """401 ``api_key_expired``: the key passed its ``expires_at``."""
+
+
+class PaymentRequiredError(APIStatusError):
+    status_code = 402
+
+
+class InsufficientCreditError(PaymentRequiredError):
+    """402 ``insufficient_credit``: the organization pays from prepaid credit and its balance is
+    used up. Never retried: add credit in the console, then send the request again. Reading,
+    listing and deleting keep working."""
+
+    @property
+    def balance_usd(self) -> str | None:
+        """The credit balance in US dollars (a decimal string), zero or slightly below."""
+        return self._str("balance_usd")
 
 
 class PermissionDeniedError(APIStatusError):
@@ -485,6 +502,7 @@ _BY_CODE: dict[str, type[APIStatusError]] = {
     "bad_request": BadRequestError,
     "authentication_failed": AuthenticationError,
     "api_key_expired": ApiKeyExpiredError,
+    "insufficient_credit": InsufficientCreditError,
     "organization_suspended": OrganizationSuspendedError,
     "insufficient_scope": InsufficientScopeError,
     "not_found": NotFoundError,
@@ -520,6 +538,7 @@ _BY_CODE: dict[str, type[APIStatusError]] = {
 _BY_STATUS: dict[int, type[APIStatusError]] = {
     400: BadRequestError,
     401: AuthenticationError,
+    402: PaymentRequiredError,
     403: PermissionDeniedError,
     404: NotFoundError,
     409: ConflictError,

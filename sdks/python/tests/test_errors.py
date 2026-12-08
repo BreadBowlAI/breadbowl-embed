@@ -26,6 +26,7 @@ EXPECTED = {
     "bad_request": "BadRequestError",
     "authentication_failed": "AuthenticationError",
     "api_key_expired": "ApiKeyExpiredError",
+    "insufficient_credit": "InsufficientCreditError",
     "organization_suspended": "OrganizationSuspendedError",
     "insufficient_scope": "InsufficientScopeError",
     "not_found": "NotFoundError",
@@ -60,6 +61,7 @@ EXPECTED = {
 STATUS_CLASS = {
     400: "BadRequestError",
     401: "AuthenticationError",
+    402: "PaymentRequiredError",
     403: "PermissionDeniedError",
     404: "NotFoundError",
     409: "ConflictError",
@@ -251,6 +253,7 @@ def test_hierarchy() -> None:
     assert issubclass(breadbowl.QueueFullError, breadbowl.RateLimitError)
     assert issubclass(breadbowl.RequestValidationError, breadbowl.UnprocessableEntityError)
     assert issubclass(breadbowl.ApiKeyExpiredError, breadbowl.AuthenticationError)
+    assert issubclass(breadbowl.InsufficientCreditError, breadbowl.PaymentRequiredError)
     assert issubclass(breadbowl.OperationTimeoutError, TimeoutError)
     assert issubclass(breadbowl.OperationFailedError, breadbowl.OperationError)
     for name in EXPECTED.values():

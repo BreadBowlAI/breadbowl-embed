@@ -105,6 +105,19 @@ export class BadRequestError extends APIStatusError {}
 export class AuthenticationError extends APIStatusError {}
 export class ApiKeyExpiredError extends AuthenticationError {}
 
+// ------------------------------------------------------------------ 402
+export class PaymentRequiredError extends APIStatusError {}
+/**
+ * The organization pays from prepaid credit and its balance is used up. Not retried: add credit
+ * in the console, then send the request again. Reading, listing and deleting keep working.
+ */
+export class InsufficientCreditError extends PaymentRequiredError {
+  /** The credit balance in US dollars (a decimal string), zero or slightly below. */
+  get balanceUsd(): string | null {
+    return str(this.details.balance_usd);
+  }
+}
+
 // ------------------------------------------------------------------ 403
 export class PermissionDeniedError extends APIStatusError {}
 export class OrganizationSuspendedError extends PermissionDeniedError {}
@@ -305,6 +318,7 @@ const BY_CODE: Record<string, StatusErrorClass> = {
   bad_request: BadRequestError,
   authentication_failed: AuthenticationError,
   api_key_expired: ApiKeyExpiredError,
+  insufficient_credit: InsufficientCreditError,
   organization_suspended: OrganizationSuspendedError,
   insufficient_scope: InsufficientScopeError,
   not_found: NotFoundError,
@@ -340,6 +354,7 @@ const BY_CODE: Record<string, StatusErrorClass> = {
 const BY_STATUS: Record<number, StatusErrorClass> = {
   400: BadRequestError,
   401: AuthenticationError,
+  402: PaymentRequiredError,
   403: PermissionDeniedError,
   404: NotFoundError,
   409: ConflictError,
