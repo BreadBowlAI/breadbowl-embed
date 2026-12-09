@@ -27,9 +27,9 @@ Until the package is published on npm, build it from the repository and install 
 ```bash
 git clone https://github.com/BreadBowlAI/breadbowl-embed.git
 cd breadbowl-embed/sdks/typescript
-pnpm install && pnpm run build && npm pack     # writes breadbowl-0.2.0.tgz
+pnpm install && pnpm run build && npm pack     # writes breadbowl-0.2.1.tgz
 # then, in your project:
-npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-0.2.0.tgz
+npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-0.2.1.tgz
 ```
 
 **Compatibility.** 0.2.x of this client and of the Python client `breadbowl` (the same minor
