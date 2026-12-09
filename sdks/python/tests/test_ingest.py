@@ -183,7 +183,7 @@ def test_batches_by_count_and_waits_for_every_operation() -> None:
     server = FakeServer()
     client, _ = make_client(server)
     result = client.ingest("support-articles", docs(25), batch_size=10)
-    assert [len(b) for b in server.batches] == [10, 10, 5]
+    assert sorted(map(len, server.batches)) == [5, 10, 10]  # concurrent batches arrive in any order
     assert sorted(server.doc_ids) == [d["doc_id"] for d in docs(25)]
     assert (result.documents, result.upserted, result.failed, result.batches) == (25, 25, 0, 3)
     assert result.ok and result.index_id == INDEX_ID and len(result.operation_ids) == 3
@@ -195,7 +195,7 @@ def test_batch_size_defaults_to_and_is_capped_by_the_model_limit() -> None:
     server = FakeServer(limits={"max_documents_per_batch": 4})
     client, api = make_client(server)
     client.ingest("kb", docs(10))
-    assert [len(b) for b in server.batches] == [4, 4, 2]
+    assert sorted(map(len, server.batches)) == [2, 4, 4]
     assert api.requests[1].path == "/v1/models/breadbowl-embed-v1.3"
     server2 = FakeServer(limits={"max_documents_per_batch": 4})
     client2, _ = make_client(server2)
@@ -226,7 +226,7 @@ def test_contract_defaults_when_the_model_cannot_be_read() -> None:
     server = FakeServer(model_status=404)
     client, _ = make_client(server)
     client.ingest("kb", docs(1500))
-    assert [len(b) for b in server.batches] == [1000, 500]
+    assert sorted(map(len, server.batches)) == [500, 1000]
 
 
 def test_a_repeated_doc_id_starts_a_new_batch_that_runs_after_the_first() -> None:
