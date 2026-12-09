@@ -8,10 +8,16 @@
 //   src/generated/openapi.ts  - openapi-typescript output (paths, components, operations)
 //   src/generated/meta.ts     - operation table with x-error-codes, the x-error-details map,
 //                               default server, spec hash
+//
+// One transformation is applied before openapi-typescript runs: an `anyOf`/`oneOf` whose
+// branches only list `required` properties (DocumentInput, PutDocumentRequest,
+// DeleteDocumentsRequest) is dropped, because openapi-typescript renders such branches as
+// `unknown` and the union collapses to `unknown`. The hand-written types in src/types.ts
+// restore the "one of these properties is required" rule.
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, resolve, relative } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import openapiTS, { astToString } from 'openapi-typescript';
 import { parse } from 'yaml';
 
@@ -30,7 +36,26 @@ const banner = `/**
 /* eslint-disable */
 `;
 
-const ast = await openapiTS(pathToFileURL(specPath), {
+function isRequiredOnly(branch) {
+  return (
+    branch !== null &&
+    typeof branch === 'object' &&
+    Object.keys(branch).length === 1 &&
+    Array.isArray(branch.required)
+  );
+}
+function dropRequiredOnlyCombinators(node) {
+  if (Array.isArray(node)) return node.map(dropRequiredOnlyCombinators);
+  if (node === null || typeof node !== 'object') return node;
+  const out = {};
+  for (const [key, value] of Object.entries(node)) {
+    if ((key === 'anyOf' || key === 'oneOf') && Array.isArray(value) && value.every(isRequiredOnly)) continue;
+    out[key] = dropRequiredOnlyCombinators(value);
+  }
+  return out;
+}
+
+const ast = await openapiTS(dropRequiredOnlyCombinators(spec), {
   // Request bodies must keep optional properties optional even when they have a default.
   defaultNonNullable: false,
   // Literal unions are enough; no runtime enums.
@@ -61,6 +86,8 @@ for (const [path, item] of Object.entries(spec.paths)) {
       authenticated: security.length > 0,
       scopes: security.flatMap((req) => Object.values(req).flat()),
       idempotencyKey: params.some((p) => p.in === 'header' && p.name === 'Idempotency-Key'),
+      prefer: params.some((p) => p.in === 'header' && p.name === 'Prefer'),
+      queryParams: params.filter((p) => p.in === 'query').map((p) => p.name),
       errorCodes: op['x-error-codes'] ?? {},
     };
   }
@@ -91,6 +118,9 @@ export interface OperationInfo {
   readonly authenticated: boolean;
   readonly scopes: readonly string[];
   readonly idempotencyKey: boolean;
+  /** Whether the operation accepts \`Prefer: wait=N\`. */
+  readonly prefer: boolean;
+  readonly queryParams: readonly string[];
   /** x-error-codes: the error codes this operation can return, per HTTP status. */
   readonly errorCodes: Readonly<Record<string, readonly string[]>>;
 }

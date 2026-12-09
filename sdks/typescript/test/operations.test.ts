@@ -1,299 +1,271 @@
-// Every operation: method, path, query, headers, body and parsed result.
+// Operations: Prefer: wait (200 finished vs 202 running), polling with long-poll and
+// Retry-After, timeouts, aborts and failed items.
 import { describe, expect, it } from 'vitest';
-import { BreadBowl, OPERATIONS, Page, VERSION, BreadBowlError, DEFAULT_BASE_URL } from '../src/index.js';
-import { API_KEY, BASE_URL, MockServer, example, makeClient } from './helpers.js';
+import {
+  APIUserAbortError,
+  OperationFailedError,
+  OperationFinishedError,
+  OperationWaitTimeoutError,
+  isFinished,
+  isSuccessful,
+  type BreadBowl,
+  type FetchLike,
+  type Operation,
+} from '../src/index.js';
+import { MockServer, errorBody, makeClient, type Recorded, type Reply } from './helpers.js';
+import { OP_ID, completedOperation, operationItems, page, runningOperation } from './samples.js';
 
-const INDEX_ID = '0b8a3d0e-5c1f-4f7e-9a51-3e2d6c4b1a90';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const DOCS = [
+  { doc_id: 'doc-1', text: 'Keys rotate.' },
+  { doc_id: 'doc-2', text: 'Refunds.', metadata: { year: 'x' } },
+];
+const LOCATION = { Location: `/v1/operations/${OP_ID}` };
 
-interface Case {
-  operation: keyof typeof OPERATIONS;
-  run: (c: BreadBowl) => PromiseLike<any>;
-  status?: number;
-  response: any;
-  method: string;
-  path: string;
-  query?: Record<string, string>;
-  body?: any;
-  idempotent?: boolean;
-  authenticated?: boolean;
-  check: (r: any) => void;
+/** A client whose clock moves only when it sleeps or the server holds a long-poll. */
+function clocked(server: MockServer): { client: BreadBowl; now: () => number } {
+  let now = 0;
+  const fetch: FetchLike = async (input, init) => {
+    const res = await server.fetch(input, init);
+    const prefer = new Headers(init.headers).get('prefer');
+    // A held poll that comes back still running took the whole wait.
+    const body = (await res.clone().json()) as { status?: string };
+    if (prefer && body.status === 'running') now += Number(prefer.slice('wait='.length)) * 1000;
+    return res;
+  };
+  const client = makeClient(server, { fetch });
+  client._now = () => now;
+  client._sleep = (ms, signal) => {
+    server.sleeps.push(ms);
+    if (signal?.aborted) return Promise.reject(new APIUserAbortError('aborted'));
+    now += ms;
+    return Promise.resolve();
+  };
+  return { client, now: () => now };
 }
 
-const CASES: Case[] = [
-  {
-    operation: 'getHealth',
-    run: (c) => c.health.live(),
-    response: example('getHealth'),
-    method: 'GET',
-    path: '/healthz',
-    authenticated: false,
-    check: (r) => expect(r.ok).toBe(true),
-  },
-  {
-    operation: 'getReadiness',
-    run: (c) => c.health.ready(),
-    response: example('getReadiness'),
-    method: 'GET',
-    path: '/readyz',
-    authenticated: false,
-    check: (r) => expect(r.model.revision).toBeTruthy(),
-  },
-  {
-    operation: 'listModels',
-    run: (c) => c.models.list({ limit: 5 }),
-    response: example('listModels'),
-    method: 'GET',
-    path: '/v1/models',
-    query: { limit: '5' },
-    check: (p: Page<any>) => {
-      expect(p).toBeInstanceOf(Page);
-      expect(p.data[0].dimensions.slots).toBe(16);
-      expect(p.hasMore).toBe(false);
-    },
-  },
-  {
-    operation: 'getModel',
-    run: (c) => c.models.get('breadbowl-embed'),
-    response: example('getModel'),
-    method: 'GET',
-    path: '/v1/models/breadbowl-embed',
-    check: (m) => expect(m.search_profiles.map((p: any) => p.name)).toContain(m.default_search_profile),
-  },
-  {
-    operation: 'encode',
-    run: (c) => c.encode({ input: 'rotate key', input_type: 'query', return: ['routing', 'attention', 'tokens'], attention_heads: 'mean' }),
-    response: example('encode'),
-    method: 'POST',
-    path: '/v1/encode',
-    body: { input: 'rotate key', input_type: 'query', return: ['routing', 'attention', 'tokens'], attention_heads: 'mean' },
-    check: (r) => expect(r.data[0].tokens[7]).toMatchObject({ start: 0, end: 6 }),
-  },
-  {
-    operation: 'score',
-    run: (c) =>
-      c.score({ query: 'refund policy', documents: [{ doc_id: 'a', text: 'Refunds.', metadata: { source: 'help-center' } }, 'Keys.'] }),
-    response: example('score', 200, 'basic'),
-    method: 'POST',
-    path: '/v1/score',
-    body: {
-      query: 'refund policy',
-      documents: [
-        { doc_id: 'a', text: 'Refunds.', metadata: { source: 'help-center' } },
-        { doc_id: '1', text: 'Keys.' },
-      ],
-    },
-    check: (r) => expect(r.results.map((x: any) => x.doc_id)).toEqual(['a', 'b']),
-  },
-  {
-    operation: 'createIndex',
-    run: (c) => c.indexes.create({ name: 'production', chunking: { max_tokens: 256 }, metadata_schema: { year: 'number' } }),
-    status: 201,
-    response: example('createIndex', 201),
-    method: 'POST',
-    path: '/v1/indexes',
-    body: { name: 'production', chunking: { max_tokens: 256 }, metadata_schema: { year: 'number' } },
-    idempotent: true,
-    check: (r) => expect(r.id).toBe(INDEX_ID),
-  },
-  {
-    operation: 'listIndexes',
-    run: (c) => c.indexes.list({ name: 'production', limit: 1 }),
-    response: example('listIndexes'),
-    method: 'GET',
-    path: '/v1/indexes',
-    query: { name: 'production', limit: '1' },
-    check: (p: Page<any>) => {
-      expect(p.hasMore).toBe(true);
-      expect(p.nextCursor).toBeTruthy();
-    },
-  },
-  {
-    operation: 'getIndex',
-    run: (c) => c.indexes.get(INDEX_ID),
-    response: example('getIndex'),
-    method: 'GET',
-    path: `/v1/indexes/${INDEX_ID}`,
-    check: (r) => expect(r.status).toBe('ready'),
-  },
-  {
-    operation: 'deleteIndex',
-    run: (c) => c.indexes.delete(INDEX_ID),
-    response: example('deleteIndex'),
-    method: 'DELETE',
-    path: `/v1/indexes/${INDEX_ID}`,
-    idempotent: true,
-    check: (r) => expect(r.documents_deleted).toBe(1204),
-  },
-  {
-    operation: 'upsertDocuments',
-    run: (c) =>
-      c.indexes.documents.upsert(INDEX_ID, [
-        { doc_id: 'doc-1', text: 'Keys.', metadata: { year: 2026 } },
-        { doc_id: 'doc-2', text: 'Refunds.' },
-      ]),
-    response: example('upsertDocuments'),
-    method: 'POST',
-    path: `/v1/indexes/${INDEX_ID}/documents`,
-    body: { documents: [{ doc_id: 'doc-1', text: 'Keys.', metadata: { year: 2026 } }, { doc_id: 'doc-2', text: 'Refunds.' }] },
-    idempotent: true,
-    check: (r) => expect(r.failed_documents).toBe(1),
-  },
-  {
-    operation: 'getDocument',
-    run: (c) => c.indexes.documents.get(INDEX_ID, 'a/b c', { return_vectors: true, dtype: 'float32' }),
-    response: example('getDocument'),
-    method: 'GET',
-    path: `/v1/indexes/${INDEX_ID}/documents/a%2Fb%20c`,
-    query: { return_vectors: 'true', dtype: 'float32' },
-    check: (r) => expect(r.chunks[0].char_end).toBe(69),
-  },
-  {
-    operation: 'deleteDocument',
-    run: (c) => c.indexes.documents.delete(INDEX_ID, 'doc-1'),
-    response: example('deleteDocument'),
-    method: 'DELETE',
-    path: `/v1/indexes/${INDEX_ID}/documents/doc-1`,
-    idempotent: true,
-    check: (r) => expect(r.deleted).toBe(true),
-  },
-  {
-    operation: 'searchIndex',
-    run: (c) => c.indexes.search(INDEX_ID, { query: 'How do I rotate a key?', top_k: 10, candidate_k: 100, filter: { source: 'docs' } }),
-    response: example('searchIndex'),
-    method: 'POST',
-    path: `/v1/indexes/${INDEX_ID}/search`,
-    body: { query: 'How do I rotate a key?', top_k: 10, candidate_k: 100, filter: { source: 'docs' } },
-    check: (r) => expect(r.results).toHaveLength(2),
-  },
-  {
-    operation: 'getUsage',
-    run: (c) => c.usage.get(),
-    response: example('getUsage'),
-    method: 'GET',
-    path: '/v1/usage',
-    check: (r) => expect(r.usage.input_tokens).toBe('1834221'),
-  },
-];
+const preferOf = (r: Recorded): string | null => r.headers.get('prefer');
 
-describe('operations', () => {
-  it('cover every operation in the contract', () => {
-    expect(CASES.map((c) => c.operation).sort()).toEqual(Object.keys(OPERATIONS).sort());
+describe('Prefer: wait on operation-creating calls', () => {
+  it('200: the operation finished within the wait', async () => {
+    const server = new MockServer().add(completedOperation(), 200, { 'Preference-Applied': 'wait=10' });
+    const op = await makeClient(server).indexes.documents.upsert('kb', DOCS, { wait: 10 });
+    expect(preferOf(server.last)).toBe('wait=10');
+    expect(op.meta.status).toBe(200);
+    expect(isFinished(op)).toBe(true);
+    expect(isSuccessful(op)).toBe(false);
+    expect(op.items?.[1]?.error?.code).toBe('quota_exceeded');
   });
 
-  it.each(CASES.map((c) => [c.operation, c] as const))('%s', async (_name, c) => {
-    const server = new MockServer().add(c.response, c.status ?? 200);
-    const result = await c.run(makeClient(server));
-    const req = server.last;
-    expect(req.method).toBe(c.method);
-    expect(req.url.origin).toBe(BASE_URL);
-    expect(req.url.pathname).toBe(c.path);
-    expect(Object.fromEntries(req.url.searchParams)).toEqual(c.query ?? {});
-    expect(req.body).toEqual(c.body);
-    expect(req.headers.get('user-agent')).toBe(`breadbowl-typescript/${VERSION}`);
-    expect(req.headers.get('accept')).toBe('application/json');
-    expect(req.headers.get('authorization')).toBe(c.authenticated === false ? null : `Bearer ${API_KEY}`);
-    expect(req.headers.get('content-type')).toBe(c.body === undefined ? null : 'application/json');
-    if (c.idempotent) expect(req.headers.get('idempotency-key')).toMatch(UUID);
-    else expect(req.headers.get('idempotency-key')).toBeNull();
-    expect(result.requestId).toBe('req-test-1');
-    c.check(result);
+  it('202: still running, with Location and Retry-After', async () => {
+    const server = new MockServer().add(runningOperation(), 202, { ...LOCATION, 'Retry-After': '1' });
+    const op = await makeClient(server).indexes.documents.upsert('kb', DOCS, { wait: 0 });
+    expect(preferOf(server.last)).toBe('wait=0');
+    expect(op.meta.status).toBe(202);
+    expect(op.meta.retryAfter).toBe(1);
+    expect(isFinished(op)).toBe(false);
+  });
+
+  it('without wait no Prefer is sent (put waits on the server by default)', async () => {
+    const server = new MockServer().add(completedOperation()).add(runningOperation(), 202).add(runningOperation(), 202);
+    const c = makeClient(server);
+    await c.indexes.documents.put('kb', 'doc-1', { text: 'x' });
+    await c.indexes.documents.upsert('kb', DOCS);
+    await c.indexes.documents.deleteMany('kb', { doc_ids: ['a'] });
+    expect(server.requests.map(preferOf)).toEqual([null, null, null]);
+  });
+
+  it('put and deleteMany accept wait', async () => {
+    const server = new MockServer().add(completedOperation()).add(completedOperation({ type: 'documents.delete' }));
+    const c = makeClient(server);
+    await c.indexes.documents.put('kb', 'doc-1', { text: 'x' }, { wait: 60 });
+    await c.indexes.documents.deleteMany('kb', { doc_ids: ['a'] }, { wait: 5 });
+    expect(server.requests.map(preferOf)).toEqual(['wait=60', 'wait=5']);
+  });
+
+  it('wait outside 0-60 is refused before sending', () => {
+    const server = new MockServer();
+    const c = makeClient(server);
+    expect(() => c.indexes.documents.put('kb', 'd', { text: 'x' }, { wait: -1 })).toThrow(RangeError);
+    expect(() => c.operations.get(OP_ID, { wait: 120 })).toThrow(RangeError);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('get with wait long-polls', async () => {
+    const server = new MockServer().add(runningOperation(), 200, { 'Preference-Applied': 'wait=30' });
+    await makeClient(server).operations.get(OP_ID, { wait: 30 });
+    expect(preferOf(server.last)).toBe('wait=30');
   });
 });
 
-describe('response metadata', () => {
-  it('is non-enumerable and carries replay information', async () => {
-    const server = new MockServer().add(example('deleteIndex'), 200, { 'Idempotent-Replayed': 'true' });
-    const res = await makeClient(server).indexes.delete(INDEX_ID, { idempotencyKey: 'my-key-1' });
-    expect(server.last.headers.get('idempotency-key')).toBe('my-key-1');
-    expect(res.meta).toMatchObject({ status: 200, idempotencyKey: 'my-key-1', idempotentReplayed: true, requestId: 'req-test-1' });
-    expect(JSON.parse(JSON.stringify(res))).toEqual(example('deleteIndex'));
-    expect(Object.keys(res)).not.toContain('meta');
+describe('operations.wait', () => {
+  it('a 202 then polling: honours the first Retry-After, then long-polls until finished', async () => {
+    const server = new MockServer()
+      .add(runningOperation(), 202, { ...LOCATION, 'Retry-After': '2' })
+      .add(runningOperation(), 200, { 'Preference-Applied': 'wait=60' })
+      .add(completedOperation(), 200);
+    const { client } = clocked(server);
+    const accepted = await client.indexes.documents.upsert('kb', DOCS);
+    const done = await client.operations.wait(accepted);
+    expect(done.status).toBe('completed');
+    expect(server.sleeps).toEqual([2000]); // the held poll needs no pause after it
+    expect(server.requests.map((r) => `${r.method} ${r.url.pathname} ${preferOf(r)}`)).toEqual([
+      'POST /v1/indexes/kb/documents null',
+      `GET /v1/operations/${OP_ID} wait=60`,
+      `GET /v1/operations/${OP_ID} wait=60`,
+    ]);
   });
 
-  it('readiness 503 resolves ok:false and is not retried', async () => {
-    const server = new MockServer().add({ ok: false }, 503);
-    const res = await makeClient(server).health.ready();
-    expect(res.ok).toBe(false);
+  it('a Retry-After on a poll is honoured', async () => {
+    const server = new MockServer()
+      .add(runningOperation(), 200, { 'Retry-After': '3' })
+      .add(runningOperation(), 200, { 'Retry-After': '1' })
+      .add(completedOperation());
+    const { client } = clocked(server);
+    await client.operations.wait(OP_ID, { longPoll: false });
+    expect(server.sleeps).toEqual([3000, 1000]);
+    expect(server.requests.map(preferOf)).toEqual([null, null, null]);
+  });
+
+  it('without Retry-After, plain polls back off from pollIntervalMs to maxPollIntervalMs', async () => {
+    const server = new MockServer();
+    for (let i = 0; i < 5; i++) server.add(runningOperation());
+    server.add(completedOperation());
+    const { client } = clocked(server);
+    await client.operations.wait(OP_ID, { longPoll: false, pollIntervalMs: 100, maxPollIntervalMs: 300 });
+    expect(server.sleeps).toEqual([100, 150, 225, 300, 300]);
+  });
+
+  it('a long-poll the server did not hold falls back to the poll interval', async () => {
+    const server = new MockServer().add(runningOperation()).add(completedOperation());
+    const c = makeClient(server);
+    await c.operations.wait(OP_ID);
+    expect(server.sleeps).toEqual([1000]);
+  });
+
+  it('by id: polls at once; an already finished operation needs no request', async () => {
+    const server = new MockServer().add(completedOperation());
+    const c = makeClient(server);
+    const done = await c.operations.wait({ id: OP_ID });
+    expect(server.requests).toHaveLength(1);
+    expect(await c.operations.wait(done)).toBe(done);
     expect(server.requests).toHaveLength(1);
   });
+
+  it('the long-poll never outlasts timeoutMs, then throws with the last operation', async () => {
+    const server = new MockServer().handle((): Reply => ({ status: 200, body: runningOperation(), headers: { 'Preference-Applied': 'wait' } }));
+    const { client, now } = clocked(server);
+    const err = await client.operations.wait(OP_ID, { timeoutMs: 90_500 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OperationWaitTimeoutError);
+    expect((err as OperationWaitTimeoutError).operation.status).toBe('running');
+    expect((err as Error).message).toMatch(/keeps running on the server/);
+    expect(server.requests.map(preferOf)).toEqual(['wait=60', 'wait=30', null]);
+    expect(now()).toBeGreaterThanOrEqual(90_000);
+  });
+
+  it('timeoutMs 0 checks once', async () => {
+    const server = new MockServer().add(runningOperation());
+    const err = await makeClient(server).operations.wait(OP_ID, { timeoutMs: 0 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OperationWaitTimeoutError);
+    expect(server.requests).toHaveLength(1);
+    expect(preferOf(server.last)).toBeNull();
+  });
+
+  it('an abort stops waiting', async () => {
+    const controller = new AbortController();
+    const server = new MockServer().handle(() => {
+      controller.abort();
+      return { body: runningOperation(), headers: { 'Retry-After': '5' } };
+    });
+    const err = await makeClient(server).operations.wait(OP_ID, { signal: controller.signal }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APIUserAbortError);
+    expect(server.requests).toHaveLength(1);
+  });
+
+  it('an already aborted signal sends nothing', async () => {
+    const server = new MockServer();
+    const err = await makeClient(server).operations.wait(OP_ID, { signal: AbortSignal.abort() }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(APIUserAbortError);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('throwOnFailure throws with the failed items', async () => {
+    const server = new MockServer().add(completedOperation());
+    const err = await makeClient(server).operations.wait(OP_ID, { throwOnFailure: true }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OperationFailedError);
+    const failed = err as OperationFailedError;
+    expect(failed.operation.id).toBe(OP_ID);
+    expect(failed.failedItems.map((i) => [i.position, i.doc_id, i.error?.code])).toEqual([[1, 'doc-2', 'quota_exceeded']]);
+    expect(failed.message).toContain('1 failed item of 2');
+    expect(server.requests).toHaveLength(1); // the items were inline
+  });
+
+  it('poll requests keep their request options', async () => {
+    const server = new MockServer().add(completedOperation());
+    await makeClient(server).operations.wait(OP_ID, { requestOptions: { headers: { 'x-trace': 't1' } } });
+    expect(server.last.headers.get('x-trace')).toBe('t1');
+  });
 });
 
-describe('index handle', () => {
-  it('binds every index operation', async () => {
+describe('failed items', () => {
+  it('from the inline items of a finished operation', async () => {
+    const server = new MockServer();
+    const items = await makeClient(server).operations.failedItems(completedOperation());
+    expect(items.map((i) => i.doc_id)).toEqual(['doc-2']);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('listed when the operation is too large to carry its items', async () => {
+    const big = completedOperation({ counts: { ...completedOperation().counts, total: 250, upserted: 247, failed: 3 } });
+    delete big.items;
+    const failed = operationItems()[1]!;
     const server = new MockServer()
-      .add(example('searchIndex'))
-      .add(example('upsertDocuments'))
-      .add(example('getDocument'))
-      .add(example('deleteDocument'))
-      .add(example('getIndex'))
-      .add(example('deleteIndex'));
-    const idx = makeClient(server).index(INDEX_ID);
-    await idx.search('q');
-    expect(server.last.body).toEqual({ query: 'q' });
-    await idx.upsert([{ doc_id: 'd', text: 't' }]);
-    await idx.getDocument('d');
-    await idx.deleteDocument('d');
-    await idx.get();
-    await idx.delete();
-    expect(server.requests.map((r) => r.method)).toEqual(['POST', 'POST', 'GET', 'DELETE', 'GET', 'DELETE']);
+      .add(page([failed, { ...failed, position: 7 }], 'n1'))
+      .add(page([{ ...failed, position: 200 }]));
+    const items = await makeClient(server).operations.failedItems(big);
+    expect(items.map((i) => i.position)).toEqual([1, 7, 200]);
+    expect(server.requests.map((r) => Object.fromEntries(r.url.searchParams))).toEqual([
+      { status: 'failed', limit: '100' },
+      { status: 'failed', limit: '100', cursor: 'n1' },
+    ]);
+  });
+
+  it('by id fetches the operation first', async () => {
+    const server = new MockServer().add(completedOperation());
+    const items = await makeClient(server).operations.failedItems(OP_ID);
+    expect(items).toHaveLength(1);
+  });
+
+  it('none when nothing failed', async () => {
+    const ok = completedOperation({ counts: { ...completedOperation().counts, upserted: 2, failed: 0 } });
+    const server = new MockServer();
+    const c = makeClient(server);
+    expect(await c.operations.failedItems(ok)).toEqual([]);
+    expect(await c.operations.throwIfFailed(ok)).toBe(ok);
+    expect(isSuccessful(ok)).toBe(true);
+  });
+
+  it('throwIfFailed: a failed or cancelled operation', async () => {
+    const c = makeClient(new MockServer());
+    const failed: Operation = {
+      ...runningOperation(),
+      status: 'failed',
+      error: { code: 'index_deleted', message: 'the index was deleted' },
+    };
+    await expect(c.operations.throwIfFailed(failed)).rejects.toThrow(/failed: index_deleted: the index was deleted/);
+    const cancelled: Operation = { ...runningOperation(), status: 'cancelled', counts: { ...runningOperation().counts, pending: 0, cancelled: 2 } };
+    const err = (await c.operations.throwIfFailed(cancelled).catch((e: unknown) => e)) as OperationFailedError;
+    expect(err).toBeInstanceOf(OperationFailedError);
+    expect(err.message).toMatch(/cancelled \(2 of 2/);
+    expect(err.failedItems).toEqual([]);
   });
 });
 
-describe('client options', () => {
-  it('reads the key and base URL from the environment', async () => {
-    const prev = { key: process.env.BREADBOWL_API_KEY, url: process.env.BREADBOWL_BASE_URL };
-    process.env.BREADBOWL_API_KEY = 'from-env';
-    process.env.BREADBOWL_BASE_URL = 'https://self-hosted.example:8080/';
-    try {
-      const server = new MockServer().add(example('getUsage'));
-      const c = new BreadBowl({ fetch: server.fetch });
-      expect(c.baseURL).toBe('https://self-hosted.example:8080');
-      await c.usage.get();
-      expect(server.last.headers.get('authorization')).toBe('Bearer from-env');
-      expect(server.last.url.host).toBe('self-hosted.example:8080');
-    } finally {
-      process.env.BREADBOWL_API_KEY = prev.key ?? '';
-      process.env.BREADBOWL_BASE_URL = prev.url ?? '';
-      if (prev.key === undefined) delete process.env.BREADBOWL_API_KEY;
-      if (prev.url === undefined) delete process.env.BREADBOWL_BASE_URL;
-    }
-  });
-
-  it('requires a key unless apiKey is explicitly null', () => {
-    const prev = process.env.BREADBOWL_API_KEY;
-    delete process.env.BREADBOWL_API_KEY;
-    try {
-      expect(() => new BreadBowl({ fetch: new MockServer().fetch })).toThrow(/No API key/);
-      expect(new BreadBowl({ apiKey: null, fetch: new MockServer().fetch }).apiKey).toBeNull();
-    } finally {
-      if (prev !== undefined) process.env.BREADBOWL_API_KEY = prev;
-    }
-  });
-
-  it('defaults to the contract server URL', () => {
-    const prev = process.env.BREADBOWL_BASE_URL;
-    delete process.env.BREADBOWL_BASE_URL;
-    try {
-      expect(new BreadBowl({ apiKey: 'k' }).baseURL).toBe(DEFAULT_BASE_URL.replace(/\/+$/, ''));
-    } finally {
-      if (prev !== undefined) process.env.BREADBOWL_BASE_URL = prev;
-    }
-  });
-
-  it('sends default and per-request headers', async () => {
-    const server = new MockServer().add(example('getUsage'));
-    await makeClient(server, { defaultHeaders: { 'X-Trace': '1' } }).usage.get({ headers: { 'X-Extra': '2' } });
-    expect(server.last.headers.get('x-trace')).toBe('1');
-    expect(server.last.headers.get('x-extra')).toBe('2');
-  });
-
-  it('checks arguments before sending', async () => {
-    const c = makeClient(new MockServer());
-    expect(() => c.indexes.get('')).toThrow(TypeError);
-    expect(() => c.index('')).toThrow(TypeError);
-    await expect(
-      c.indexes.documents.upsert(INDEX_ID, [{ doc_id: 'a', text: 'b', metadata: { x: Number.NaN } }]),
-    ).rejects.toThrow(BreadBowlError);
+describe('cancel', () => {
+  it('a finished operation answers operation_finished', async () => {
+    const server = new MockServer().add(errorBody('operation_finished'), 409);
+    const err = await makeClient(server).operations.cancel(OP_ID).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OperationFinishedError);
+    expect((err as OperationFinishedError).operationStatus).toBe(errorBody('operation_finished').error.details?.status ?? null);
+    expect(server.requests).toHaveLength(1);
   });
 });

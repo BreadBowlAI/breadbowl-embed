@@ -2,42 +2,32 @@
 
 from __future__ import annotations
 
-from typing import (
-    Any,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Generator,
-    Iterator,
-    List,
-    Optional,
-    Type,
-    TypeVar,
-)
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from typing import Any
 
 from ._errors import APIResponseError
-from ._models import BaseModel, ResponseMeta
+from ._models import ResponseMeta
 
 __all__ = ["SyncPage", "AsyncPage", "AsyncPaginator"]
 
-T = TypeVar("T", bound=BaseModel)
 
-
-def parse_page_data[T: BaseModel](item_cls: Type[T], data: Any) -> tuple[List[T], bool, Optional[str]]:
-    items = [item_cls.from_dict(x) for x in data.get("data") or []]
+def parse_page_data[T](
+    parse_item: Callable[[Mapping[str, Any]], T], data: Any
+) -> tuple[list[T], bool, str | None]:
+    items = [parse_item(x) for x in data.get("data") or []]
     has_more = bool(data.get("has_more"))
     next_cursor = data.get("next_cursor")
     return items, has_more, next_cursor if isinstance(next_cursor, str) else None
 
 
-class _PageBase[T: BaseModel]:
+class _PageBase[T]:
     def __init__(
         self,
-        data: List[T],
+        data: list[T],
         has_more: bool,
-        next_cursor: Optional[str],
+        next_cursor: str | None,
         meta: ResponseMeta,
-        cursor: Optional[str],
+        cursor: str | None,
     ) -> None:
         self.data = data
         self.has_more = has_more
@@ -46,7 +36,7 @@ class _PageBase[T: BaseModel]:
         self._cursor = cursor
 
     @property
-    def request_id(self) -> Optional[str]:
+    def request_id(self) -> str | None:
         return self.meta.request_id
 
     def has_next_page(self) -> bool:
@@ -68,33 +58,37 @@ class _PageBase[T: BaseModel]:
             )
         return self.next_cursor
 
+    def __len__(self) -> int:
+        return len(self.data)
+
     def __repr__(self) -> str:
         return f"{type(self).__name__}(items={len(self.data)}, has_more={self.has_more})"
 
 
-class SyncPage(_PageBase[T]):
-    """One page. Iterating it yields every item of this page and the following ones."""
+class SyncPage[T](_PageBase[T]):
+    """One page. Iterating it yields every item of this page and of the following ones
+    (fetched lazily); ``.data`` is this page's items only."""
 
     def __init__(
         self,
-        data: List[T],
+        data: list[T],
         has_more: bool,
-        next_cursor: Optional[str],
+        next_cursor: str | None,
         meta: ResponseMeta,
-        cursor: Optional[str],
+        cursor: str | None,
         fetch: Callable[[str], SyncPage[T]],
     ) -> None:
         super().__init__(data, has_more, next_cursor, meta, cursor)
         self._fetch = fetch
 
-    def next_page(self) -> Optional[SyncPage[T]]:
+    def next_page(self) -> SyncPage[T] | None:
         """The next page, or ``None`` after the last one."""
         if not self.has_next_page():
             return None
         return self._fetch(self._check_progress())
 
     def iter_pages(self) -> Iterator[SyncPage[T]]:
-        page: Optional[SyncPage[T]] = self
+        page: SyncPage[T] | None = self
         while page is not None:
             yield page
             page = page.next_page()
@@ -104,28 +98,28 @@ class SyncPage(_PageBase[T]):
             yield from page.data
 
 
-class AsyncPage(_PageBase[T]):
+class AsyncPage[T](_PageBase[T]):
     """One page. ``async for`` over it yields every item of this page and the following ones."""
 
     def __init__(
         self,
-        data: List[T],
+        data: list[T],
         has_more: bool,
-        next_cursor: Optional[str],
+        next_cursor: str | None,
         meta: ResponseMeta,
-        cursor: Optional[str],
+        cursor: str | None,
         fetch: Callable[[str], Awaitable[AsyncPage[T]]],
     ) -> None:
         super().__init__(data, has_more, next_cursor, meta, cursor)
         self._fetch = fetch
 
-    async def next_page(self) -> Optional[AsyncPage[T]]:
+    async def next_page(self) -> AsyncPage[T] | None:
         if not self.has_next_page():
             return None
         return await self._fetch(self._check_progress())
 
     async def iter_pages(self) -> AsyncIterator[AsyncPage[T]]:
-        page: Optional[AsyncPage[T]] = self
+        page: AsyncPage[T] | None = self
         while page is not None:
             yield page
             page = await page.next_page()
@@ -136,9 +130,9 @@ class AsyncPage(_PageBase[T]):
                 yield item
 
 
-class AsyncPaginator[T: BaseModel]:
-    """What async ``list()`` returns: ``await`` it for the first page, or ``async for`` over
-    it for every item across pages."""
+class AsyncPaginator[T]:
+    """What async ``list()`` methods return: ``await`` it for the first page, or ``async for``
+    over it for every item across pages."""
 
     def __init__(self, first: Callable[[], Awaitable[AsyncPage[T]]]) -> None:
         self._first = first

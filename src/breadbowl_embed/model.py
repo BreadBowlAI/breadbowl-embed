@@ -11,11 +11,14 @@ from safetensors.torch import load_file, save_file
 
 from ._weights import read_safetensors
 from .architecture import QKVRetriever
+from .chunking import Chunk, chunk_texts
 from .config import (ARCHITECTURE_NAME, FORMAT, LOADER_ONLY_TOKENIZER_KEYS, ScoringConfig, canonical_json,
                      compute_dtype_name, encoding_config, fingerprint, format_with_span, sha256_file,
                      validate_config)
 from .embeddings import Embeddings
-from .retrieval import Index, SearchResult
+from .families import family_for
+from .representation import Representation
+from .retrieval import Index, SearchResult, model_representation
 from .scoring import Explanation, Scores, explain, score, score_routing
 from .tokenization import TokenizedText, display_strings, map_offsets, segments_for
 
@@ -25,7 +28,8 @@ _TORCH_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16"
 DEFAULT_BATCH_SIZE = 1
 
 
-def validate_manifest(root: Path) -> dict:
+def validate_manifest(root: Path, *, weights: bool = True) -> dict:
+    """Check a release directory against its manifest; weights=False skips model.safetensors."""
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest.get("format") != FORMAT:
         raise ValueError("Unsupported model manifest format.")
@@ -34,6 +38,8 @@ def validate_manifest(root: Path) -> dict:
     if not required.issubset(files):
         raise ValueError("Model manifest is missing required release files.")
     for relative, digest in files.items():
+        if not weights and relative == "model.safetensors":
+            continue
         member = PurePosixPath(relative)
         # Hub snapshots use symlinks into a shared blob cache. Validate the
         # manifest name lexically and verify bytes, without rejecting those links.
@@ -101,113 +107,45 @@ def _construction_context():
     return no_init_weights()
 
 
-class BreadBowl:
-    """One model, paired routing/value slots, no service dependency.
+_RELEASE_PATTERNS = ["config.json", "manifest.json", "backbone/*", "tokenizer/*"]
 
-    `network` exposes the underlying torch.nn.Module for research use.
-    Encoders return CPU tensors and retain raw document-value magnitudes.
+
+def _release_directory(model_id_or_path: str | Path, *, revision: str | None, local_files_only: bool,
+                       weights: bool) -> Path:
+    """A local release directory: the path itself, or a Hub snapshot (without weights if not needed)."""
+    path = Path(model_id_or_path)
+    if not path.is_dir():
+        patterns = _RELEASE_PATTERNS + (["model.safetensors"] if weights else [])
+        path = Path(snapshot_download(str(model_id_or_path), revision=revision, local_files_only=local_files_only,
+                                      allow_patterns=patterns))
+    if not (path / "manifest.json").exists():
+        raise ValueError("This repository has no BreadBowl weight release yet (manifest.json missing).")
+    return path
+
+
+def _loaded_revision(path: Path) -> str | None:
+    # A Hub snapshot directory is named after its commit.
+    return path.name if path.parent.name == "snapshots" else None
+
+
+class _TextPipeline:
+    """Text formats, tokenisation and chunking of a release: everything before the network.
+
+    Shared by BreadBowl and BreadBowlTokenizer, so both tokenise and chunk identically.
     """
-    def __init__(self, network: QKVRetriever, tokenizer, config: dict, *,
-                 representation_id: str, device: str = "cpu", compute_dtype: str = "native",
-                 release_id: str | None = None, weights_sha256: str | None = None,
-                 loaded_revision: str | None = None):
+    config: dict
+    tokenizer: object
+    special_ids: frozenset
+
+    def _setup_text(self, tokenizer, config: dict) -> None:
         validate_config(config)
         self.config = deepcopy(config)
-        self.scoring = ScoringConfig(**config["scoring"])
         self.tokenizer = tokenizer
         # The model was trained and evaluated with right padding and right truncation; a causal
         # backbone gives different states for left-padded text.
         self.tokenizer.padding_side = "right"
         self.tokenizer.truncation_side = "right"
         self.special_ids = frozenset(int(i) for i in getattr(tokenizer, "all_special_ids", []))
-        self.device = torch.device(device)
-        self.network = network.to(self.device).eval()
-        self.representation_id = representation_id
-        self.compute_dtype = compute_dtype
-        self.release_id = release_id
-        self.weights_sha256 = weights_sha256
-        self.loaded_revision = loaded_revision
-
-    @classmethod
-    def from_pretrained(cls, model_id_or_path: str | Path, *, revision: str | None = None,
-                        device: str | None = None, dtype=None,
-                        local_files_only: bool = False) -> "BreadBowl":
-        """Load a complete verified release (local directory or Hugging Face repo id).
-
-        dtype: None/"native" keeps the stored parameter dtypes (float32 for v1.3; mixed for the
-        v1.2 preview); "float32", "bfloat16" or "float16" (or a torch.dtype) casts each tensor
-        while it is read, so peak memory stays near the cast model's size. The compute dtype is
-        part of the representation identity. device defaults to "cpu"; CUDA and MPS must be
-        selected explicitly.
-        """
-        dtype_name = compute_dtype_name(dtype)
-        device = device or "cpu"
-        path = Path(model_id_or_path)
-        if not path.is_dir():
-            path = Path(snapshot_download(str(model_id_or_path), revision=revision,
-                                          local_files_only=local_files_only,
-                                          allow_patterns=["config.json", "manifest.json", "model.safetensors",
-                                                          "backbone/*", "tokenizer/*"]))
-        if not (path / "manifest.json").exists():
-            raise ValueError("This repository has no BreadBowl weight release yet (manifest.json missing).")
-        manifest = validate_manifest(path)
-        config = json.loads((path / "config.json").read_text())
-        validate_config(config)
-        with _construction_context():
-            network, tokenizer = QKVRetriever.from_config(
-                config["architecture"], train_config=config.get("inference_setup", {}),
-                backbone_init="config", backbone_source_override=str(path / "backbone"),
-                tokenizer_source_override=str(path / "tokenizer"), local_files_only_override=True,
-                enable_gradient_checkpointing=False,
-            )
-        target = _TORCH_DTYPES.get(dtype_name)
-        # Native: Safetensors maps the file, so weights are shared, reclaimable page cache rather
-        # than private memory. A cast needs new storage: read and cast tensor by tensor instead.
-        state = (load_file(str(path / "model.safetensors")) if target is None
-                 else read_safetensors(path / "model.safetensors", target))
-        network.load_state_dict(state, strict=True, assign=True)
-        del state
-        if target is not None:  # as Module.to(dtype): floating buffers (e.g. rotary frequencies) too
-            for module in network.modules():
-                for name, buffer in module._buffers.items():
-                    if buffer is not None and buffer.is_floating_point():
-                        module._buffers[name] = buffer.to(target)
-        identity = fingerprint({"model": manifest["representation_id"], "compute_dtype": dtype_name})
-        # A Hub snapshot directory is named after its commit.
-        loaded_revision = path.name if path.parent.name == "snapshots" else None
-        return cls(network, tokenizer, config, representation_id=identity, device=device,
-                   compute_dtype=dtype_name, release_id=manifest["representation_id"],
-                   weights_sha256=manifest["files"]["model.safetensors"], loaded_revision=loaded_revision)
-
-    def save_pretrained(self, directory: str | Path) -> None:
-        """Create an inference-only release with a checksum manifest."""
-        root = Path(directory)
-        root.mkdir(parents=True, exist_ok=False)
-        backbone_config = deepcopy(self.network.backbone.config)
-        backbone_config.use_cache = False
-        backbone_config.save_pretrained(root / "backbone")
-        tokenizer = deepcopy(self.tokenizer)
-        if hasattr(tokenizer, "backend_tokenizer"):
-            tokenizer.backend_tokenizer.no_padding()
-            tokenizer.backend_tokenizer.no_truncation()
-        tokenizer.save_pretrained(root / "tokenizer")
-        tokenizer_config_path = root / "tokenizer/tokenizer_config.json"
-        tokenizer_config = json.loads(tokenizer_config_path.read_text())
-        # Loader location metadata must not change cache identity on a resave.
-        for key in LOADER_ONLY_TOKENIZER_KEYS:
-            tokenizer_config.pop(key, None)
-        tokenizer_config_path.write_text(canonical_json(tokenizer_config) + "\n")
-        # Clone aliases deliberately so strict state-dict loading preserves every key.
-        tensors = {k: v.detach().cpu().contiguous().clone() for k, v in self.network.state_dict().items()}
-        save_file(tensors, str(root / "model.safetensors"))
-        del tensors
-        config = deepcopy(self.config)
-        config["architecture"]["backbone"].update({"pretrained": "backbone", "local_files_only": True,
-                                                    "gradient_checkpointing": False})
-        if config["schema_version"] >= 2:
-            config["release"]["weights_sha256"] = sha256_file(root / "model.safetensors")
-        (root / "config.json").write_text(canonical_json(config) + "\n")
-        write_manifest(root, config)
 
     # ---- tokenisation -----------------------------------------------------------------------
     def format_texts(self, texts: list[str], kind: str, *,
@@ -288,6 +226,133 @@ class BreadBowl:
                                            self._limit(kind), True)
             items.extend(part)
         return items
+
+    def chunk(self, texts: list[str], config=None) -> list[list[Chunk]]:
+        """Cut documents into token windows exactly as the hosted service does (one list per text).
+
+        config: a ChunkingConfig, a mapping in the API's `ChunkingConfig` shape, or None for the
+        defaults (max_tokens = the document token limit, overlap_tokens 64, minimum_chunk_tokens
+        32). Encode the chunks' `text` with encode_documents; see breadbowl_embed.chunking.
+        """
+        return chunk_texts(self, texts, config)
+
+
+class BreadBowlTokenizer(_TextPipeline):
+    """A release's tokenizer and text formats without its weights.
+
+    `tokenize`, `format_texts` and `chunk` give exactly what the BreadBowl loaded from the same
+    release gives, without downloading or loading the network (for chunking or counting tokens
+    on a machine that does not encode).
+    """
+
+    def __init__(self, tokenizer, config: dict, *, release_id: str | None = None,
+                 loaded_revision: str | None = None):
+        self._setup_text(tokenizer, config)
+        self.release_id = release_id
+        self.loaded_revision = loaded_revision
+
+    @classmethod
+    def from_pretrained(cls, model_id_or_path: str | Path, *, revision: str | None = None,
+                        local_files_only: bool = False) -> "BreadBowlTokenizer":
+        """Load a release's verified config and tokenizer files (a Hub snapshot skips the weights)."""
+        path = _release_directory(model_id_or_path, revision=revision, local_files_only=local_files_only,
+                                  weights=False)
+        manifest = validate_manifest(path, weights=False)
+        config = json.loads((path / "config.json").read_text())
+        validate_config(config)
+        tokenizer = family_for(config).load_tokenizer(config, path)
+        return cls(tokenizer, config, release_id=manifest["representation_id"],
+                   loaded_revision=_loaded_revision(path))
+
+
+class BreadBowl(_TextPipeline):
+    """One model, paired routing/value slots, no service dependency.
+
+    `network` exposes the underlying torch.nn.Module for research use.
+    Encoders return CPU tensors and retain raw document-value magnitudes.
+    """
+    def __init__(self, network: QKVRetriever, tokenizer, config: dict, *,
+                 representation_id: str, device: str = "cpu", compute_dtype: str = "native",
+                 release_id: str | None = None, weights_sha256: str | None = None,
+                 loaded_revision: str | None = None):
+        self._setup_text(tokenizer, config)
+        self.scoring = ScoringConfig(**config["scoring"])
+        self.device = torch.device(device)
+        self.network = network.to(self.device).eval()
+        self.representation_id = representation_id
+        self.compute_dtype = compute_dtype
+        self.release_id = release_id
+        self.weights_sha256 = weights_sha256
+        self.loaded_revision = loaded_revision
+
+    @classmethod
+    def from_pretrained(cls, model_id_or_path: str | Path, *, revision: str | None = None,
+                        device: str | None = None, dtype=None,
+                        local_files_only: bool = False) -> "BreadBowl":
+        """Load a complete verified release (local directory or Hugging Face repo id).
+
+        dtype: None/"native" keeps the stored parameter dtypes (float32 for v1.3; mixed for the
+        v1.2 preview); "float32", "bfloat16" or "float16" (or a torch.dtype) casts each tensor
+        while it is read, so peak memory stays near the cast model's size. The compute dtype is
+        part of the representation identity. device defaults to "cpu"; CUDA and MPS must be
+        selected explicitly.
+        """
+        dtype_name = compute_dtype_name(dtype)
+        device = device or "cpu"
+        path = _release_directory(model_id_or_path, revision=revision, local_files_only=local_files_only,
+                                  weights=True)
+        manifest = validate_manifest(path)
+        config = json.loads((path / "config.json").read_text())
+        validate_config(config)
+        family = family_for(config)  # the release's architecture decides how it is built
+        with _construction_context():
+            network, tokenizer = family.build(config, path)
+        target = _TORCH_DTYPES.get(dtype_name)
+        # Native: Safetensors maps the file, so weights are shared, reclaimable page cache rather
+        # than private memory. A cast needs new storage: read and cast tensor by tensor instead.
+        state = (load_file(str(path / "model.safetensors")) if target is None
+                 else read_safetensors(path / "model.safetensors", target))
+        network.load_state_dict(state, strict=True, assign=True)
+        del state
+        if target is not None:  # as Module.to(dtype): floating buffers (e.g. rotary frequencies) too
+            for module in network.modules():
+                for name, buffer in module._buffers.items():
+                    if buffer is not None and buffer.is_floating_point():
+                        module._buffers[name] = buffer.to(target)
+        identity = fingerprint({"model": manifest["representation_id"], "compute_dtype": dtype_name})
+        return cls(network, tokenizer, config, representation_id=identity, device=device,
+                   compute_dtype=dtype_name, release_id=manifest["representation_id"],
+                   weights_sha256=manifest["files"]["model.safetensors"], loaded_revision=_loaded_revision(path))
+
+    def save_pretrained(self, directory: str | Path) -> None:
+        """Create an inference-only release with a checksum manifest."""
+        root = Path(directory)
+        root.mkdir(parents=True, exist_ok=False)
+        backbone_config = deepcopy(self.network.backbone.config)
+        backbone_config.use_cache = False
+        backbone_config.save_pretrained(root / "backbone")
+        tokenizer = deepcopy(self.tokenizer)
+        if hasattr(tokenizer, "backend_tokenizer"):
+            tokenizer.backend_tokenizer.no_padding()
+            tokenizer.backend_tokenizer.no_truncation()
+        tokenizer.save_pretrained(root / "tokenizer")
+        tokenizer_config_path = root / "tokenizer/tokenizer_config.json"
+        tokenizer_config = json.loads(tokenizer_config_path.read_text())
+        # Loader location metadata must not change cache identity on a resave.
+        for key in LOADER_ONLY_TOKENIZER_KEYS:
+            tokenizer_config.pop(key, None)
+        tokenizer_config_path.write_text(canonical_json(tokenizer_config) + "\n")
+        # Clone aliases deliberately so strict state-dict loading preserves every key.
+        tensors = {k: v.detach().cpu().contiguous().clone() for k, v in self.network.state_dict().items()}
+        save_file(tensors, str(root / "model.safetensors"))
+        del tensors
+        config = deepcopy(self.config)
+        config["architecture"]["backbone"].update({"pretrained": "backbone", "local_files_only": True,
+                                                    "gradient_checkpointing": False})
+        if config["schema_version"] >= 2:
+            config["release"]["weights_sha256"] = sha256_file(root / "model.safetensors")
+        (root / "config.json").write_text(canonical_json(config) + "\n")
+        write_manifest(root, config)
 
     # ---- encoding ---------------------------------------------------------------------------
     @torch.inference_mode()
@@ -378,12 +443,21 @@ class BreadBowl:
         self._check(queries)
         return explain(queries, documents, config=self.scoring)
 
+    def representation(self, stored_dtype: str = "float16") -> Representation:
+        """The API's Representation of this model's vectors stored as `stored_dtype`.
+
+        stored_dtype: "float16" (what the hosted service and Index(storage="float16") store) or
+        "float32". Vectors are interchangeable with a hosted index's exactly when `.id` equals
+        the index's `representation.id`; `Representation.hosted(model)` is the hosted setting.
+        """
+        return Representation.for_model(self, stored_dtype=stored_dtype)
+
     def index(self, documents: Embeddings, *, ids: list[str], metadata=None, storage: str = "float32",
               profile=None) -> Index:
         """An Index over encoded documents; `profile` is its default search profile ("default")."""
         self._check(documents)
         return Index(documents.without_tokens(), ids, scoring=self.scoring, metadata=metadata, storage=storage,
-                     profile=profile)
+                     profile=profile, representation=model_representation(self))
 
     def load_index(self, directory: str | Path, *, mmap: bool = False, verify: bool = True) -> Index:
         """Load an index, refusing one built from a different model representation."""

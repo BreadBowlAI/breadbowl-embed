@@ -95,11 +95,14 @@ def search_slots_exact(query_unit: np.ndarray, blocks, k: int):
     return scores.reshape(queries, slots, k), hits.reshape(queries, slots, k)
 
 
-def search_slots_faiss(query_unit: np.ndarray, faiss_index, k: int):
-    """Same contract as search_slots_exact, through a FAISS inner-product index of all slots."""
+def search_slots_faiss(query_unit: np.ndarray, faiss_index, k: int, params=None):
+    """Same contract as search_slots_exact, through a FAISS inner-product index of all slots.
+
+    `params` (faiss.SearchParameters) can restrict the search to selected slot ids.
+    """
     queries, slots, dimension = query_unit.shape
     flat = np.ascontiguousarray(query_unit.reshape(-1, dimension), dtype=np.float32)
-    scores, hits = faiss_index.search(flat, k)
+    scores, hits = faiss_index.search(flat, k) if params is None else faiss_index.search(flat, k, params=params)
     hits = hits.astype(np.int64)
     scores, hits = merge_slot_hits([scores.astype(np.float32)], [hits], k)
     return scores.reshape(queries, slots, k), hits.reshape(queries, slots, k)

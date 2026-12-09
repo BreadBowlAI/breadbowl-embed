@@ -1,3 +1,5 @@
+import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,26 @@ from breadbowl_embed import BreadBowl
 from breadbowl_embed.architecture import QKVRetriever
 from breadbowl_embed.config import FORMAT
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def read_conformance(name: str) -> dict | None:
+    """A shared fixture from conformance/, or None where it is not shipped (the sdist has tests only)."""
+    path = ROOT / "conformance" / name
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def conformance_tool():
+    """tools/make_conformance.py as a module, or skip where the repository's tools are absent."""
+    path = ROOT / "tools/make_conformance.py"
+    if not path.exists():
+        pytest.skip("tools/make_conformance.py is not available (installed from an sdist)")
+    spec = importlib.util.spec_from_file_location("make_conformance", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 WORDS = {"[PAD]": 0, "[UNK]": 1, "search": 2, "Query": 3, ":": 4, "cats": 5, "dogs": 6,
          "fish": 7, "water": 8, "land": 9}
 
@@ -21,11 +43,11 @@ def word_tokenizer() -> PreTrainedTokenizerFast:
     return PreTrainedTokenizerFast(tokenizer_object=tokenizer_core, pad_token="[PAD]", unk_token="[UNK]")
 
 
-@pytest.fixture
-def tiny_model():
-    torch.manual_seed(13)
-    tokenizer = word_tokenizer()
-    backbone = BertModel(BertConfig(vocab_size=10, hidden_size=16, num_hidden_layers=1,
+def build_tiny_model(tokenizer=None, *, max_document_length: int = 16, seed: int = 13) -> BreadBowl:
+    """A randomly initialised BreadBowl around a one-layer BERT; word tokenizer by default."""
+    torch.manual_seed(seed)
+    tokenizer = tokenizer if tokenizer is not None else word_tokenizer()
+    backbone = BertModel(BertConfig(vocab_size=len(tokenizer), hidden_size=16, num_hidden_layers=1,
                                     num_attention_heads=2, intermediate_size=24,
                                     hidden_dropout_prob=0.0, attention_probs_dropout_prob=0.0, attn_implementation="eager"))
     network = QKVRetriever(backbone=backbone, num_slots=3, d_attn=16, num_heads=2, d_k=8, d_v=8,
@@ -37,11 +59,45 @@ def tiny_model():
                                                   "dropout": 0, "use_layer_norm": True},
                                "heads": {"d_k": 8, "d_v": 8, "value_adapter_hidden_dim": 16}},
               "preprocessing": {"query_format": "{instruction} Query: {query}", "document_format": "{text}",
-                                "default_instruction": "search", "max_query_length": 12, "max_document_length": 16},
+                                "default_instruction": "search", "max_query_length": 12,
+                                "max_document_length": max_document_length},
               "scoring": {"qk_mode": "logmeanexp", "tau_k": 0.02, "tau_v": 0.1, "value_mix": 0.25},
               "inference_setup": {"stage": "weak", "use_lora": False},
               "routing_normalized": True, "value_normalized": False}
     return BreadBowl(network, tokenizer, config, representation_id="tiny-test")
+
+
+@pytest.fixture
+def tiny_model():
+    return build_tiny_model()
+
+
+BPE_CORPUS = [
+    "Octopuses have three hearts and blue blood.", "The archive keeps forgotten letters.",
+    "章鱼有三颗心脏。東京の図書館。검색 색인。", "😀👍🏽🇯🇵 emoji 🐙 and ∑∫√∞", "café naïve résumé Zürich",
+    "Русский текст and العربية and हिन्दी", "tabs\tand\nnewlines   spaces",
+] * 3
+
+
+def byte_bpe_tokenizer() -> PreTrainedTokenizerFast:
+    """A small byte-level BPE tokenizer (NFC normaliser, as Qwen's), trained in memory."""
+    from tokenizers import decoders, normalizers, pre_tokenizers, processors, trainers
+    from tokenizers.models import BPE
+    core = Tokenizer(BPE())
+    core.normalizer = normalizers.NFC()
+    core.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    core.post_processor = processors.ByteLevel(trim_offsets=False)
+    core.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=420, special_tokens=["<pad>", "<eos>"], show_progress=False,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+    core.train_from_iterator(BPE_CORPUS, trainer)
+    return PreTrainedTokenizerFast(tokenizer_object=core, pad_token="<pad>", eos_token="<eos>")
+
+
+@pytest.fixture
+def bpe_model():
+    """A tiny model with a byte-level BPE tokenizer and a 16-token document limit."""
+    return build_tiny_model(byte_bpe_tokenizer())
 
 
 def build_tiny_qwen_checkpoint(root: Path) -> dict:

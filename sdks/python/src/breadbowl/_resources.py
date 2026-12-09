@@ -1,390 +1,318 @@
-"""Resource namespaces. Each operation is built once as a ``Call`` and executed by the sync or
-async client; only the execution differs."""
+"""Resource namespaces of the synchronous client."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Awaitable,
-    Callable,
-    Dict,
-    List,
-    Mapping,
-    Optional,
-    Sequence,
-    Type,
-    TypeVar,
-    Union,
-)
+import datetime as dt
+import math
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Unpack
 
-from . import _batching as batching
-from ._base import Call, compact, query_value, require_id
-from ._batching import DEFAULT_BATCH_SIZE, BatchUpsertError, UpsertBatchResult
-from ._errors import BreadBowlError, ChunkLimitExceededError
+from . import _calls as calls
+from ._base import MAX_PREFER_WAIT, Call, RequestOptions
+from ._bridge import item_chunks
+from ._errors import OperationTimeoutError
 from ._generated import (
-    AttentionHeads,
+    ApiKeyScope,
+    ApiKeyStatus,
     ChunkingConfig,
-    EncodeReturnField,
+    DailyUsageGroupBy,
     EncodingFormat,
-    InputType,
-    MetadataFilter,
-    MetadataSchema,
+    Filter,
+    OperationItemStatus,
+    OperationStatus,
     TensorDtype,
+    TextRetention,
 )
 from ._models import (
+    ApiKey,
     BaseModel,
+    CreatedApiKey,
+    DailyUsage,
     DeleteDocumentResponse,
     DeleteIndexResponse,
-    DocumentOutcome,
-    EncodeResponse,
+    Document,
+    DocumentSummary,
     HealthStatus,
     Index,
-    Metadata,
     Model,
+    Operation,
+    OperationItem,
+    Organization,
     ReadinessStatus,
     ResponseMeta,
-    ScoreResponse,
     SearchResponse,
-    StoredDocument,
-    UpsertDocumentsResponse,
     UsageSummary,
 )
-from ._pagination import AsyncPage, AsyncPaginator, SyncPage, parse_page_data
+from ._pagination import SyncPage, parse_page_data
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ._client import AsyncBreadBowl, BreadBowl
+    from ._client import BreadBowl
+    from ._ingest import IngestProgress, IngestResult
 
-__all__ = ["Document", "DocumentLike"]
+__all__ = [
+    "Models",
+    "Indexes",
+    "Documents",
+    "Operations",
+    "ApiKeys",
+    "OrganizationResource",
+    "UsageResource",
+    "Health",
+    "IndexHandle",
+    "poll_delay",
+]
 
-M = TypeVar("M", bound=BaseModel)
-
-
-@dataclass
-class Document:
-    """A document to score or upsert. Plain dicts with the same keys work too."""
-
-    doc_id: str
-    text: str
-    metadata: Optional[Metadata] = None
-
-
-DocumentLike = Union[Document, Mapping[str, Any]]
-
-
-def _document(value: Any, position: int, *, allow_str: bool) -> Dict[str, Any]:
-    if isinstance(value, Document):
-        return compact({"doc_id": value.doc_id, "text": value.text, "metadata": value.metadata})
-    if isinstance(value, Mapping):
-        return compact(dict(value))
-    if allow_str and isinstance(value, str):
-        return {"doc_id": str(position), "text": value}
-    raise TypeError(
-        f"document {position} must be a breadbowl.Document or a mapping with doc_id and text, "
-        f"got {type(value).__name__}"
-    )
+# Polling an operation when the server does not hold the request (no long poll).
+POLL_INITIAL = 1.0
+POLL_MAX = 10.0
 
 
-def _model_parser[M: BaseModel](cls: Type[M]) -> Callable[[Any, ResponseMeta], M]:
-    return lambda data, meta: cls.from_dict(data)._with_meta(meta)
+def poll_delay(attempt: int, poll_interval: float | None, retry_after: float | None) -> float:
+    """Seconds before the next poll: the caller's interval or a gentle backoff, never less than
+    the server's ``Retry-After``."""
+    base = poll_interval if poll_interval is not None else min(POLL_MAX, POLL_INITIAL * 1.5**attempt)
+    return max(base, retry_after or 0.0)
 
 
-# ---------------------------------------------------------------------------- call builders
-
-
-def encode_call(
-    input: Union[str, Sequence[str]],
-    *,
-    input_type: InputType,
-    model: Optional[str],
-    instruction: Optional[str],
-    return_: Optional[Sequence[EncodeReturnField]],
-    encoding_format: Optional[EncodingFormat],
-    dtype: Optional[TensorDtype],
-    attention_heads: Optional[AttentionHeads],
-) -> Call[EncodeResponse]:
-    if not isinstance(input, str):
-        input = list(input)
-    body = compact(
-        {
-            "model": model,
-            "input": input,
-            "input_type": input_type,
-            "instruction": instruction,
-            "return": list(return_) if return_ is not None else None,
-            "encoding_format": encoding_format,
-            "dtype": dtype,
-            "attention_heads": attention_heads,
-        }
-    )
-    return Call("encode", _model_parser(EncodeResponse), body=body)
-
-
-def score_call(
-    query: str,
-    documents: Sequence[Union[DocumentLike, str]],
-    *,
-    model: Optional[str],
-    instruction: Optional[str],
-    explain: Optional[bool],
-    return_attention: Optional[bool],
-    attention_heads: Optional[AttentionHeads],
-    encoding_format: Optional[EncodingFormat],
-    dtype: Optional[TensorDtype],
-) -> Call[ScoreResponse]:
-    body = compact(
-        {
-            "model": model,
-            "query": query,
-            "instruction": instruction,
-            "documents": [_document(d, i, allow_str=True) for i, d in enumerate(documents)],
-            "explain": explain,
-            "return_attention": return_attention,
-            "attention_heads": attention_heads,
-            "encoding_format": encoding_format,
-            "dtype": dtype,
-        }
-    )
-    return Call("score", _model_parser(ScoreResponse), body=body)
-
-
-def search_call(
-    index_id: str,
-    query: str,
-    *,
-    top_k: Optional[int],
-    candidate_k: Optional[int],
-    filter: Optional[MetadataFilter],
-    instruction: Optional[str],
-    explain: Optional[bool],
-    return_attention: Optional[bool],
-    return_vectors: Optional[bool],
-    attention_heads: Optional[AttentionHeads],
-    encoding_format: Optional[EncodingFormat],
-    dtype: Optional[TensorDtype],
-) -> Call[SearchResponse]:
-    body = compact(
-        {
-            "query": query,
-            "instruction": instruction,
-            "top_k": top_k,
-            "candidate_k": candidate_k,
-            "filter": dict(filter) if filter is not None else None,
-            "explain": explain,
-            "return_attention": return_attention,
-            "return_vectors": return_vectors,
-            "attention_heads": attention_heads,
-            "encoding_format": encoding_format,
-            "dtype": dtype,
-        }
-    )
-    return Call(
-        "searchIndex",
-        _model_parser(SearchResponse),
-        path_params={"index_id": require_id("index_id", index_id)},
-        body=body,
-    )
-
-
-def create_index_call(
-    name: str,
-    *,
-    model: Optional[str],
-    search_profile: Optional[str],
-    text_retention: Optional[str],
-    chunking: Optional[ChunkingConfig],
-    metadata_schema: Optional[MetadataSchema],
-    idempotency_key: str,
-) -> Call[Index]:
-    body = compact(
-        {
-            "name": name,
-            "model": model,
-            "search_profile": search_profile,
-            "text_retention": text_retention,
-            "chunking": compact(dict(chunking)) if chunking is not None else None,
-            "metadata_schema": dict(metadata_schema) if metadata_schema is not None else None,
-        }
-    )
-    return Call("createIndex", _model_parser(Index), body=body, idempotency_key=idempotency_key)
-
-
-def _documents(documents: Sequence[DocumentLike]) -> List[Dict[str, Any]]:
-    if isinstance(documents, (str, bytes, Mapping, Document)):
-        raise TypeError("documents must be a sequence of documents")
-    return [_document(d, i, allow_str=False) for i, d in enumerate(documents)]
-
-
-def upsert_call(
-    index_id: str, documents: Sequence[DocumentLike], idempotency_key: str, timeout: Any = None
-) -> Call[UpsertDocumentsResponse]:
-    return Call(
-        "upsertDocuments",
-        _model_parser(UpsertDocumentsResponse),
-        path_params={"index_id": require_id("index_id", index_id)},
-        body={"documents": _documents(documents)},
-        idempotency_key=idempotency_key,
-        timeout=timeout,
-    )
-
-
-def get_document_call(
-    index_id: str,
-    doc_id: str,
-    *,
-    return_vectors: Optional[bool],
-    encoding_format: Optional[EncodingFormat],
-    dtype: Optional[TensorDtype],
-) -> Call[StoredDocument]:
-    query = {
-        k: query_value(v)
-        for k, v in compact(
-            {"return_vectors": return_vectors, "encoding_format": encoding_format, "dtype": dtype}
-        ).items()
-    }
-    return Call(
-        "getDocument",
-        _model_parser(StoredDocument),
-        path_params={"index_id": require_id("index_id", index_id), "doc_id": require_id("doc_id", doc_id)},
-        query=query or None,
-    )
-
-
-def delete_document_call(index_id: str, doc_id: str, idempotency_key: str) -> Call[DeleteDocumentResponse]:
-    return Call(
-        "deleteDocument",
-        _model_parser(DeleteDocumentResponse),
-        path_params={"index_id": require_id("index_id", index_id), "doc_id": require_id("doc_id", doc_id)},
-        idempotency_key=idempotency_key,
-    )
-
-
-def get_index_call(index_id: str) -> Call[Index]:
-    return Call("getIndex", _model_parser(Index), path_params={"index_id": require_id("index_id", index_id)})
-
-
-def delete_index_call(index_id: str, idempotency_key: str) -> Call[DeleteIndexResponse]:
-    return Call(
-        "deleteIndex",
-        _model_parser(DeleteIndexResponse),
-        path_params={"index_id": require_id("index_id", index_id)},
-        idempotency_key=idempotency_key,
-    )
-
-
-def _readiness(data: Any, meta: ResponseMeta) -> ReadinessStatus:
-    return ReadinessStatus.from_dict(data)._with_meta(meta)
-
-
-def _list_query(limit: Optional[int], cursor: Optional[str], **filters: Any) -> Dict[str, Any]:
-    return compact({**filters, "limit": limit, "cursor": cursor})
-
-
-# ---------------------------------------------------------------------------- sync resources
+def long_poll_seconds(remaining: float | None, cap: int) -> int:
+    if remaining is None:
+        return cap
+    return max(1, min(cap, math.ceil(remaining)))
 
 
 class _SyncResource:
     def __init__(self, client: BreadBowl) -> None:
         self._client = client
 
-    def _list(
-        self, operation_id: str, item_cls: Type[M], query: Dict[str, Any], cursor: Optional[str]
-    ) -> SyncPage[M]:
-        def fetch(cur: Optional[str]) -> SyncPage[M]:
-            q = compact({**query, "cursor": cur})
+    def _list[T: BaseModel](
+        self,
+        operation_id: str,
+        item_cls: type[T],
+        query: dict[str, Any],
+        options: RequestOptions,
+        path_params: dict[str, str] | None = None,
+    ) -> SyncPage[T]:
+        def fetch(cursor: str | None) -> SyncPage[T]:
+            q = {**query, **({"cursor": cursor} if cursor else {})}
 
-            def parse(data: Any, meta: ResponseMeta) -> SyncPage[M]:
-                items, has_more, next_cursor = parse_page_data(item_cls, data)
-                return SyncPage(items, has_more, next_cursor, meta, cur, fetch)
+            def parse(data: Any, meta: ResponseMeta) -> SyncPage[T]:
+                items, has_more, next_cursor = parse_page_data(item_cls.from_dict, data)
+                return SyncPage(items, has_more, next_cursor, meta, cursor, fetch)
 
-            page: SyncPage[M] = self._client._call(Call(operation_id, parse, query=q))
-            return page
+            return self._client._call(
+                Call(operation_id, parse, path_params=dict(path_params or {}), query=q, options=options)
+            )
 
-        return fetch(cursor)
+        return fetch(None)
 
 
 class Models(_SyncResource):
-    def list(self, *, limit: Optional[int] = None, cursor: Optional[str] = None) -> SyncPage[Model]:
-        """Models served by this deployment, default first. Iterate the page for all of them."""
-        return self._list("listModels", Model, _list_query(limit, None), cursor)
+    def list(self, *, limit: int | None = None, **options: Unpack[RequestOptions]) -> SyncPage[Model]:
+        """Every model this deployment knows, default first. Iterate the page for all of them."""
+        return self._list("listModels", Model, calls.list_query(limit), options)
 
-    def get(self, model: str) -> Model:
-        """A model by immutable id or alias."""
-        return self._client._call(
-            Call("getModel", _model_parser(Model), path_params={"model": require_id("model", model)})
-        )
+    def get(self, model: str, **options: Unpack[RequestOptions]) -> Model:
+        """A model by id (``breadbowl-embed-v1.3``) or alias (``breadbowl-embed``)."""
+        return self._client._call(calls.get_model(model, options))
 
 
 class Documents(_SyncResource):
+    """``client.indexes.documents``: write, inspect and delete an index's documents."""
+
     def upsert(
         self,
-        index_id: str,
-        documents: Sequence[DocumentLike],
+        index: Any,
+        documents: Iterable[calls.DocumentLike],
         *,
-        idempotency_key: Optional[str] = None,
-    ) -> UpsertDocumentsResponse:
-        """Upsert 1–50 documents (at most ``limits.max_chunks_per_upsert`` chunks). Always check
-        ``.failed``: a 200 can contain per-document failures. Uses the client's
-        ``upsert_timeout`` (180 s by default: about 3 chunks are encoded per second)."""
-        key = idempotency_key or self._client.new_idempotency_key()
-        return self._client._call(upsert_call(index_id, documents, key, self._client.upsert_timeout))
+        representation_id: Any = None,
+        force: bool | None = None,
+        wait: float | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Operation:
+        """Queue 1 to ``limits.max_documents_per_batch`` documents and return the operation.
 
-    def upsert_batched(
+        Documents are ``{"doc_id", "text"?, "metadata"?, "chunks"?}``; ``chunks`` (precomputed
+        vectors, with ``representation_id``) may hold numpy arrays or torch tensors. ``wait``
+        (≤ 60 s) asks the server to answer once the operation finishes; otherwise call
+        ``.wait()`` on the result. For any number of documents use :meth:`BreadBowl.ingest`."""
+        body = calls.upsert_body(documents, representation_id=representation_id, force=force)
+        return self._client._call(
+            calls.upsert_documents(
+                Operation, index, body, wait=wait, idempotency_key=idempotency_key, options=options
+            )
+        )
+
+    def upsert_vectors(
         self,
-        index_id: str,
-        documents: Sequence[DocumentLike],
+        index: Any,
+        doc_ids: Sequence[str],
+        vectors: Any,
         *,
-        batch_size: int = DEFAULT_BATCH_SIZE,
-    ) -> UpsertBatchResult:
-        """Upsert any number of documents in requests of up to ``batch_size`` (≤ 50) documents.
+        representation_id: Any,
+        metadata: Sequence[Mapping[str, Any] | None] | None = None,
+        texts: Sequence[str | None] | None = None,
+        vector_dtype: TensorDtype = "float16",
+        force: bool | None = None,
+        wait: float | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Operation:
+        """Upsert documents as precomputed vectors, one chunk per document.
 
-        A batch rejected with ``chunk_limit_exceeded`` is split and retried; a single document
-        over the chunk limit is reported as a failed outcome. Outcomes are merged in input order.
-        Any other failure raises ``BatchUpsertError`` with the outcomes so far and the pending
-        ``doc_id``s. Each request has its own ``Idempotency-Key``."""
-        queue = batching.prepare(_documents(documents), batch_size)
-        total = sum(len(b) for b in queue)
-        outcomes: Dict[int, DocumentOutcome] = {}
-        responses: List[UpsertDocumentsResponse] = []
-        while queue:
-            batch = queue.popleft()
-            try:
-                response = self.upsert(index_id, [doc for _, doc in batch])
-            except ChunkLimitExceededError as err:
-                if len(batch) == 1:
-                    outcomes[batch[0][0]] = batching.too_large(batch[0][1]["doc_id"], err)
-                else:
-                    queue.extendleft(reversed(batching.split(batch, err)))
-                continue
-            except BreadBowlError as err:
-                partial = batching.result(index_id, total, outcomes, responses)
-                raise BatchUpsertError(err, partial, batching.pending_ids(batch, queue)) from err
-            responses.append(response)
-            batching.record(outcomes, batch, response)
-        return batching.result(index_id, total, outcomes, responses)
+        ``vectors`` has ``.routing``/``.value`` of shape ``[documents, slots, dim]`` (library
+        ``Embeddings``, numpy arrays, torch tensors). ``representation_id`` must be the index's
+        (``index.representation.id`` or ``breadbowl_embed.Representation.hosted(model).id``).
+        ``texts`` are stored and give offsets on indexes with ``text_retention: store``."""
+        ids = list(doc_ids)
+        chunks = item_chunks(vectors, len(ids), dtype=vector_dtype)
+        docs: list[dict[str, Any]] = []
+        for i, (doc_id, chunk) in enumerate(zip(ids, chunks)):
+            doc: dict[str, Any] = {"doc_id": doc_id, "chunks": [chunk]}
+            if metadata is not None and metadata[i] is not None:
+                doc["metadata"] = dict(metadata[i])  # type: ignore[arg-type]
+            if texts is not None and texts[i] is not None:
+                doc["text"] = texts[i]
+                chunk.setdefault("char_start", 0)
+                chunk.setdefault("char_end", len(texts[i]))  # type: ignore[arg-type]
+            docs.append(doc)
+        body = calls.upsert_body(docs, representation_id=representation_id, force=force)
+        return self._client._call(
+            calls.upsert_documents(
+                Operation, index, body, wait=wait, idempotency_key=idempotency_key, options=options
+            )
+        )
+
+    def put(
+        self,
+        index: Any,
+        doc_id: str,
+        *,
+        text: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        chunks: Sequence[Mapping[str, Any]] | None = None,
+        representation_id: Any = None,
+        force: bool | None = None,
+        wait: float | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Operation:
+        """Upsert one document. Without ``wait`` the server waits up to 30 s; the operation's
+        single item says what happened."""
+        return self._client._call(
+            calls.put_document(
+                Operation,
+                index,
+                doc_id,
+                text=text,
+                metadata=metadata,
+                chunks=chunks,
+                representation_id=representation_id,
+                force=force,
+                wait=wait,
+                idempotency_key=idempotency_key,
+                options=options,
+            )
+        )
 
     def get(
         self,
-        index_id: str,
+        index: Any,
         doc_id: str,
         *,
-        return_vectors: Optional[bool] = None,
-        encoding_format: Optional[EncodingFormat] = None,
-        dtype: Optional[TensorDtype] = None,
-    ) -> StoredDocument:
+        include: str | Sequence[str] | None = None,
+        encoding_format: EncodingFormat | None = None,
+        dtype: TensorDtype | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Document:
+        """A stored document. ``include``: ``chunks``, ``text`` (indexes that store text),
+        ``vectors`` (implies ``chunks``)."""
         return self._client._call(
-            get_document_call(
-                index_id, doc_id, return_vectors=return_vectors, encoding_format=encoding_format, dtype=dtype
+            calls.get_document(
+                index, doc_id, include=include, encoding_format=encoding_format, dtype=dtype, options=options
+            )
+        )
+
+    def list(
+        self,
+        index: Any,
+        *,
+        doc_id_prefix: str | None = None,
+        limit: int | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> SyncPage[DocumentSummary]:
+        """Documents by ``doc_id`` (UTF-8 byte order). Iterate the page for every page."""
+        return self._list(
+            "listDocuments",
+            DocumentSummary,
+            calls.list_query(limit, doc_id_prefix=doc_id_prefix),
+            options,
+            {"index": calls.index_ref(index)},
+        )
+
+    def update(
+        self,
+        index: Any,
+        doc_id: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+        remove: Sequence[str] | None = None,
+        mode: str | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Document:
+        """Change metadata without re-encoding: ``mode="merge"`` (default) sets ``metadata`` keys
+        and removes ``remove``; ``mode="replace"`` replaces all metadata. Not billed."""
+        return self._client._call(
+            calls.update_document(
+                index,
+                doc_id,
+                metadata=metadata,
+                remove=remove,
+                mode=mode,
+                idempotency_key=idempotency_key,
+                options=options,
             )
         )
 
     def delete(
-        self, index_id: str, doc_id: str, *, idempotency_key: Optional[str] = None
+        self,
+        index: Any,
+        doc_id: str,
+        *,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
     ) -> DeleteDocumentResponse:
-        """Delete a document; ``deleted`` is ``False`` when it did not exist."""
-        key = idempotency_key or self._client.new_idempotency_key()
-        return self._client._call(delete_document_call(index_id, doc_id, key))
+        """Delete one document and its vectors at once."""
+        return self._client._call(
+            calls.delete_document(index, doc_id, idempotency_key=idempotency_key, options=options)
+        )
+
+    def delete_many(
+        self,
+        index: Any,
+        *,
+        doc_ids: Sequence[str] | None = None,
+        filter: Filter | Mapping[str, Any] | None = None,
+        wait: float | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Operation:
+        """Queue the deletion of ``doc_ids`` (at most ``limits.max_documents_per_batch``) or of
+        every document matching ``filter``; missing documents become ``not_found`` items."""
+        return self._client._call(
+            calls.delete_documents(
+                Operation,
+                index,
+                doc_ids=doc_ids,
+                filter=filter,
+                wait=wait,
+                idempotency_key=idempotency_key,
+                options=options,
+            )
+        )
 
 
 class Indexes(_SyncResource):
@@ -396,358 +324,359 @@ class Indexes(_SyncResource):
         self,
         name: str,
         *,
-        model: Optional[str] = None,
-        search_profile: Optional[str] = None,
-        chunking: Optional[ChunkingConfig] = None,
-        metadata_schema: Optional[MetadataSchema] = None,
-        text_retention: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
+        description: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        model: str | None = None,
+        search_profile: str | None = None,
+        chunking: ChunkingConfig | Mapping[str, Any] | None = None,
+        metadata_schema: Mapping[str, str] | None = None,
+        text_retention: TextRetention | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
     ) -> Index:
-        key = idempotency_key or self._client.new_idempotency_key()
+        """Create an index. It pins the resolved model, its representation, the search
+        profile, the chunking and the text retention for its whole life."""
         return self._client._call(
-            create_index_call(
+            calls.create_index(
                 name,
+                description=description,
+                labels=labels,
                 model=model,
                 search_profile=search_profile,
-                text_retention=text_retention,
                 chunking=chunking,
                 metadata_schema=metadata_schema,
-                idempotency_key=key,
+                text_retention=text_retention,
+                idempotency_key=idempotency_key,
+                options=options,
             )
         )
 
     def list(
-        self, *, name: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None
+        self, *, name: str | None = None, limit: int | None = None, **options: Unpack[RequestOptions]
     ) -> SyncPage[Index]:
-        """Indexes, newest first. Iterate the page to walk every page."""
-        return self._list("listIndexes", Index, _list_query(limit, None, name=name), cursor)
+        """Indexes, newest first (``name``: only that one). Iterate the page for every page."""
+        return self._list("listIndexes", Index, calls.list_query(limit, name=name), options)
 
-    def get(self, index_id: str) -> Index:
-        return self._client._call(get_index_call(index_id))
+    def get(self, index: Any, **options: Unpack[RequestOptions]) -> Index:
+        """An index by id (``idx_…``) or name."""
+        return self._client._call(calls.get_index(index, options))
 
-    def delete(self, index_id: str, *, idempotency_key: Optional[str] = None) -> DeleteIndexResponse:
-        key = idempotency_key or self._client.new_idempotency_key()
-        return self._client._call(delete_index_call(index_id, key))
-
-    def search(
+    def update(
         self,
-        index_id: str,
-        query: str,
+        index: Any,
         *,
-        top_k: Optional[int] = None,
-        candidate_k: Optional[int] = None,
-        filter: Optional[MetadataFilter] = None,
-        instruction: Optional[str] = None,
-        explain: Optional[bool] = None,
-        return_attention: Optional[bool] = None,
-        return_vectors: Optional[bool] = None,
-        attention_heads: Optional[AttentionHeads] = None,
-        encoding_format: Optional[EncodingFormat] = None,
-        dtype: Optional[TensorDtype] = None,
-    ) -> SearchResponse:
+        name: str | None = None,
+        description: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> Index:
+        """Rename an index or change its description or labels (nothing else can change)."""
         return self._client._call(
-            search_call(
-                index_id,
-                query,
-                top_k=top_k,
-                candidate_k=candidate_k,
-                filter=filter,
-                instruction=instruction,
-                explain=explain,
-                return_attention=return_attention,
-                return_vectors=return_vectors,
-                attention_heads=attention_heads,
-                encoding_format=encoding_format,
-                dtype=dtype,
+            calls.update_index(
+                index,
+                name=name,
+                description=description,
+                labels=labels,
+                idempotency_key=idempotency_key,
+                options=options,
             )
         )
 
-
-class IndexHandle:
-    """Operations bound to one index: ``client.index("idx_...")``."""
-
-    def __init__(self, client: BreadBowl, index_id: str) -> None:
-        self._client = client
-        self.id = require_id("index_id", index_id)
-
-    def get(self) -> Index:
-        return self._client.indexes.get(self.id)
-
-    def delete(self, *, idempotency_key: Optional[str] = None) -> DeleteIndexResponse:
-        return self._client.indexes.delete(self.id, idempotency_key=idempotency_key)
-
-    def search(self, query: str, **kwargs: Any) -> SearchResponse:
-        return self._client.indexes.search(self.id, query, **kwargs)
-
-    def upsert(
-        self, documents: Sequence[DocumentLike], *, idempotency_key: Optional[str] = None
-    ) -> UpsertDocumentsResponse:
-        return self._client.indexes.documents.upsert(self.id, documents, idempotency_key=idempotency_key)
-
-    def upsert_batched(
-        self, documents: Sequence[DocumentLike], *, batch_size: int = DEFAULT_BATCH_SIZE
-    ) -> UpsertBatchResult:
-        return self._client.indexes.documents.upsert_batched(self.id, documents, batch_size=batch_size)
-
-    def get_document(self, doc_id: str, **kwargs: Any) -> StoredDocument:
-        return self._client.indexes.documents.get(self.id, doc_id, **kwargs)
-
-    def delete_document(
-        self, doc_id: str, *, idempotency_key: Optional[str] = None
-    ) -> DeleteDocumentResponse:
-        return self._client.indexes.documents.delete(self.id, doc_id, idempotency_key=idempotency_key)
-
-    def __repr__(self) -> str:
-        return f"IndexHandle({self.id!r})"
+    def delete(
+        self, index: Any, *, idempotency_key: str | None = None, **options: Unpack[RequestOptions]
+    ) -> DeleteIndexResponse:
+        """Delete an index; its documents and vectors are removed in the background."""
+        return self._client._call(calls.delete_index(index, idempotency_key=idempotency_key, options=options))
 
 
-class UsageResource(_SyncResource):
-    def get(self) -> UsageSummary:
-        """Current-month usage, limits, remaining allowance and the calling key's settings."""
-        return self._client._call(Call("getUsage", _model_parser(UsageSummary)))
+class Operations(_SyncResource):
+    """``client.operations``: follow, page through, wait for and cancel operations."""
 
-
-class Health(_SyncResource):
-    def live(self) -> HealthStatus:
-        """``GET /healthz`` (no key needed)."""
-        return self._client._call(Call("getHealth", _model_parser(HealthStatus)))
-
-    def ready(self) -> ReadinessStatus:
-        """``GET /readyz``. Returns ``ok=False`` on 503 instead of raising."""
-        return self._client._call(Call("getReadiness", _readiness, accept_statuses=(503,)))
-
-
-# ---------------------------------------------------------------------------- async resources
-
-
-class _AsyncResource:
-    def __init__(self, client: AsyncBreadBowl) -> None:
-        self._client = client
-
-    def _list(
-        self, operation_id: str, item_cls: Type[M], query: Dict[str, Any], cursor: Optional[str]
-    ) -> AsyncPaginator[M]:
-        def fetch(cur: Optional[str]) -> Awaitable[AsyncPage[M]]:
-            q = compact({**query, "cursor": cur})
-
-            def parse(data: Any, meta: ResponseMeta) -> AsyncPage[M]:
-                items, has_more, next_cursor = parse_page_data(item_cls, data)
-                return AsyncPage(items, has_more, next_cursor, meta, cur, fetch)
-
-            result: Awaitable[AsyncPage[M]] = self._client._call(Call(operation_id, parse, query=q))
-            return result
-
-        return AsyncPaginator(lambda: fetch(cursor))
-
-
-class AsyncModels(_AsyncResource):
-    def list(self, *, limit: Optional[int] = None, cursor: Optional[str] = None) -> AsyncPaginator[Model]:
-        return self._list("listModels", Model, _list_query(limit, None), cursor)
-
-    async def get(self, model: str) -> Model:
-        result: Model = await self._client._call(
-            Call("getModel", _model_parser(Model), path_params={"model": require_id("model", model)})
-        )
-        return result
-
-
-class AsyncDocuments(_AsyncResource):
-    async def upsert(
+    def list(
         self,
-        index_id: str,
-        documents: Sequence[DocumentLike],
         *,
-        idempotency_key: Optional[str] = None,
-    ) -> UpsertDocumentsResponse:
-        key = idempotency_key or self._client.new_idempotency_key()
-        result: UpsertDocumentsResponse = await self._client._call(
-            upsert_call(index_id, documents, key, self._client.upsert_timeout)
+        index: Any = None,
+        status: OperationStatus | None = None,
+        limit: int | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> SyncPage[Operation]:
+        """Operations, newest first, optionally of one index or in one status."""
+        return self._list(
+            "listOperations", Operation, calls.list_operations_query(index, status, limit), options
         )
-        return result
 
-    async def upsert_batched(
-        self,
-        index_id: str,
-        documents: Sequence[DocumentLike],
-        *,
-        batch_size: int = DEFAULT_BATCH_SIZE,
-    ) -> UpsertBatchResult:
-        """Async :meth:`Documents.upsert_batched`."""
-        queue = batching.prepare(_documents(documents), batch_size)
-        total = sum(len(b) for b in queue)
-        outcomes: Dict[int, DocumentOutcome] = {}
-        responses: List[UpsertDocumentsResponse] = []
-        while queue:
-            batch = queue.popleft()
-            try:
-                response = await self.upsert(index_id, [doc for _, doc in batch])
-            except ChunkLimitExceededError as err:
-                if len(batch) == 1:
-                    outcomes[batch[0][0]] = batching.too_large(batch[0][1]["doc_id"], err)
-                else:
-                    queue.extendleft(reversed(batching.split(batch, err)))
-                continue
-            except BreadBowlError as err:
-                partial = batching.result(index_id, total, outcomes, responses)
-                raise BatchUpsertError(err, partial, batching.pending_ids(batch, queue)) from err
-            responses.append(response)
-            batching.record(outcomes, batch, response)
-        return batching.result(index_id, total, outcomes, responses)
+    def get(
+        self, operation: Any, *, wait: float | None = None, **options: Unpack[RequestOptions]
+    ) -> Operation:
+        """An operation by id. ``wait`` (≤ 60 s) holds the request until it finishes."""
+        return self._client._call(calls.get_operation(Operation, operation, wait=wait, options=options))
 
-    async def get(
+    def list_items(
         self,
-        index_id: str,
-        doc_id: str,
+        operation: Any,
         *,
-        return_vectors: Optional[bool] = None,
-        encoding_format: Optional[EncodingFormat] = None,
-        dtype: Optional[TensorDtype] = None,
-    ) -> StoredDocument:
-        result: StoredDocument = await self._client._call(
-            get_document_call(
-                index_id, doc_id, return_vectors=return_vectors, encoding_format=encoding_format, dtype=dtype
-            )
+        status: OperationItemStatus | None = None,
+        limit: int | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> SyncPage[OperationItem]:
+        """An operation's items in request order (``status="failed"`` for failures)."""
+        return self._list(
+            "listOperationItems",
+            OperationItem,
+            calls.list_items_query(status, limit),
+            options,
+            {"operation_id": calls.operation_id(operation)},
         )
-        return result
 
-    async def delete(
-        self, index_id: str, doc_id: str, *, idempotency_key: Optional[str] = None
-    ) -> DeleteDocumentResponse:
-        key = idempotency_key or self._client.new_idempotency_key()
-        result: DeleteDocumentResponse = await self._client._call(delete_document_call(index_id, doc_id, key))
-        return result
+    def cancel(
+        self, operation: Any, *, idempotency_key: str | None = None, **options: Unpack[RequestOptions]
+    ) -> Operation:
+        """Cancel: pending items become ``cancelled``; committed items stay."""
+        return self._client._call(
+            calls.cancel_operation(Operation, operation, idempotency_key=idempotency_key, options=options)
+        )
+
+    def wait(
+        self,
+        operation: Any,
+        *,
+        timeout: float | None = None,
+        poll_interval: float | None = None,
+        request_options: RequestOptions | None = None,
+    ) -> Operation:
+        """Wait until an operation (an id or an ``Operation``) finishes and return it.
+
+        By default the server is long-polled with ``Prefer: wait``; when it does not hold the
+        request, or with ``poll_interval``, the operation is polled every ``poll_interval``
+        seconds (a gentle backoff by default), never sooner than ``Retry-After``. Raises
+        :class:`OperationTimeoutError` after ``timeout`` seconds (``None``: no limit); the operation
+        keeps running on the server. ``request_options`` apply to each poll."""
+        return self._wait(
+            operation, timeout=timeout, poll_interval=poll_interval, options=request_options or {}
+        )
+
+    def _wait(
+        self,
+        operation: Any,
+        *,
+        timeout: float | None,
+        poll_interval: float | None,
+        options: RequestOptions,
+        max_long_poll: int = MAX_PREFER_WAIT,
+        stop: Callable[[], bool] | None = None,
+    ) -> Operation:
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be >= 0")
+        if poll_interval is not None and poll_interval <= 0:
+            raise ValueError("poll_interval must be > 0")
+        op = operation if isinstance(operation, Operation) else self.get(operation, **options)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        long_poll = poll_interval is None
+        attempt = 0
+        while not op.done:
+            if stop is not None and stop():
+                return op
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise OperationTimeoutError(
+                    f"operation {op.id} is still {op.status} after {timeout} s "
+                    f"({op.counts.pending} of {op.counts.total} items pending)",
+                    op,
+                )
+            retry_after = op.meta.retry_after if op.meta else None
+            if long_poll:
+                started = time.monotonic()
+                op = self.get(op.id, wait=long_poll_seconds(remaining, max_long_poll), **options)
+                held = bool(op.meta and op.meta.preference_applied) or time.monotonic() - started >= 1.0
+                if op.done or held:
+                    continue
+                retry_after = op.meta.retry_after if op.meta else None
+            delay = poll_delay(attempt, poll_interval, retry_after)
+            if remaining is not None:
+                delay = min(delay, max(0.0, remaining))
+            self._client._sleep(delay)
+            attempt += 1
+            if not long_poll:
+                op = self.get(op.id, **options)
+        return op
 
 
-class AsyncIndexes(_AsyncResource):
-    def __init__(self, client: AsyncBreadBowl) -> None:
-        super().__init__(client)
-        self.documents = AsyncDocuments(client)
+class ApiKeys(_SyncResource):
+    """``client.api_keys`` (scope ``keys:manage``). A key can only grant scopes it holds."""
 
-    async def create(
+    def list(
+        self,
+        *,
+        status: ApiKeyStatus | None = None,
+        limit: int | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> SyncPage[ApiKey]:
+        return self._list("listApiKeys", ApiKey, calls.list_api_keys_query(status, limit), options)
+
+    def create(
         self,
         name: str,
         *,
-        model: Optional[str] = None,
-        search_profile: Optional[str] = None,
-        chunking: Optional[ChunkingConfig] = None,
-        metadata_schema: Optional[MetadataSchema] = None,
-        text_retention: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
-    ) -> Index:
-        key = idempotency_key or self._client.new_idempotency_key()
-        result: Index = await self._client._call(
-            create_index_call(
+        scopes: Sequence[ApiKeyScope] | None = None,
+        expires_at: str | dt.datetime | None = None,
+        rate_limits: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> CreatedApiKey:
+        """Create a key; ``.secret`` is returned only this once. ``scopes`` default to the
+        calling key's."""
+        return self._client._call(
+            calls.create_api_key(
                 name,
-                model=model,
-                search_profile=search_profile,
-                text_retention=text_retention,
-                chunking=chunking,
-                metadata_schema=metadata_schema,
-                idempotency_key=key,
+                scopes=scopes,
+                expires_at=expires_at,
+                rate_limits=rate_limits,
+                idempotency_key=idempotency_key,
+                options=options,
             )
         )
-        return result
 
-    def list(
-        self, *, name: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None
-    ) -> AsyncPaginator[Index]:
-        return self._list("listIndexes", Index, _list_query(limit, None, name=name), cursor)
+    def get(self, key_id: str, **options: Unpack[RequestOptions]) -> ApiKey:
+        return self._client._call(calls.get_api_key(key_id, options))
 
-    async def get(self, index_id: str) -> Index:
-        result: Index = await self._client._call(get_index_call(index_id))
-        return result
-
-    async def delete(self, index_id: str, *, idempotency_key: Optional[str] = None) -> DeleteIndexResponse:
-        key = idempotency_key or self._client.new_idempotency_key()
-        result: DeleteIndexResponse = await self._client._call(delete_index_call(index_id, key))
-        return result
-
-    async def search(
+    def update(
         self,
-        index_id: str,
-        query: str,
+        key_id: str,
         *,
-        top_k: Optional[int] = None,
-        candidate_k: Optional[int] = None,
-        filter: Optional[MetadataFilter] = None,
-        instruction: Optional[str] = None,
-        explain: Optional[bool] = None,
-        return_attention: Optional[bool] = None,
-        return_vectors: Optional[bool] = None,
-        attention_heads: Optional[AttentionHeads] = None,
-        encoding_format: Optional[EncodingFormat] = None,
-        dtype: Optional[TensorDtype] = None,
-    ) -> SearchResponse:
-        result: SearchResponse = await self._client._call(
-            search_call(
-                index_id,
-                query,
-                top_k=top_k,
-                candidate_k=candidate_k,
-                filter=filter,
-                instruction=instruction,
-                explain=explain,
-                return_attention=return_attention,
-                return_vectors=return_vectors,
-                attention_heads=attention_heads,
-                encoding_format=encoding_format,
-                dtype=dtype,
+        name: str | None = None,
+        scopes: Sequence[ApiKeyScope] | None = None,
+        rate_limits: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> ApiKey:
+        return self._client._call(
+            calls.update_api_key(
+                key_id,
+                name=name,
+                scopes=scopes,
+                rate_limits=rate_limits,
+                idempotency_key=idempotency_key,
+                options=options,
             )
         )
-        return result
 
-
-class AsyncIndexHandle:
-    def __init__(self, client: AsyncBreadBowl, index_id: str) -> None:
-        self._client = client
-        self.id = require_id("index_id", index_id)
-
-    async def get(self) -> Index:
-        return await self._client.indexes.get(self.id)
-
-    async def delete(self, *, idempotency_key: Optional[str] = None) -> DeleteIndexResponse:
-        return await self._client.indexes.delete(self.id, idempotency_key=idempotency_key)
-
-    async def search(self, query: str, **kwargs: Any) -> SearchResponse:
-        return await self._client.indexes.search(self.id, query, **kwargs)
-
-    async def upsert(
-        self, documents: Sequence[DocumentLike], *, idempotency_key: Optional[str] = None
-    ) -> UpsertDocumentsResponse:
-        return await self._client.indexes.documents.upsert(
-            self.id, documents, idempotency_key=idempotency_key
+    def revoke(
+        self, key_id: str, *, idempotency_key: str | None = None, **options: Unpack[RequestOptions]
+    ) -> ApiKey:
+        """Revoke a key at once (revoking a revoked key returns it unchanged)."""
+        return self._client._call(
+            calls.revoke_api_key(key_id, idempotency_key=idempotency_key, options=options)
         )
 
-    async def upsert_batched(
-        self, documents: Sequence[DocumentLike], *, batch_size: int = DEFAULT_BATCH_SIZE
-    ) -> UpsertBatchResult:
-        return await self._client.indexes.documents.upsert_batched(self.id, documents, batch_size=batch_size)
+    def rotate(
+        self,
+        key_id: str,
+        *,
+        grace_period_seconds: int | None = None,
+        idempotency_key: str | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> CreatedApiKey:
+        """Create a replacement key (``.secret`` shown once); the old key stops working at once
+        or after ``grace_period_seconds`` (at most 7 days)."""
+        return self._client._call(
+            calls.rotate_api_key(
+                key_id,
+                grace_period_seconds=grace_period_seconds,
+                idempotency_key=idempotency_key,
+                options=options,
+            )
+        )
 
-    async def get_document(self, doc_id: str, **kwargs: Any) -> StoredDocument:
-        return await self._client.indexes.documents.get(self.id, doc_id, **kwargs)
 
-    async def delete_document(
-        self, doc_id: str, *, idempotency_key: Optional[str] = None
-    ) -> DeleteDocumentResponse:
-        return await self._client.indexes.documents.delete(self.id, doc_id, idempotency_key=idempotency_key)
+class OrganizationResource(_SyncResource):
+    def get(self, **options: Unpack[RequestOptions]) -> Organization:
+        """The calling key's organization: plan, status and limits."""
+        return self._client._call(calls.get_organization(options))
+
+
+class UsageResource(_SyncResource):
+    def summary(self, **options: Unpack[RequestOptions]) -> UsageSummary:
+        """The current billing period: meters, storage, limits and remaining allowance."""
+        return self._client._call(calls.get_usage(options))
+
+    def daily(
+        self,
+        start: str | dt.date,
+        end: str | dt.date,
+        *,
+        group_by: DailyUsageGroupBy | None = None,
+        **options: Unpack[RequestOptions],
+    ) -> DailyUsage:
+        """Metered usage per UTC day from ``start`` to ``end`` (inclusive, at most 93 days),
+        optionally grouped by ``model``, ``operation`` or ``index``."""
+        return self._client._call(calls.get_daily_usage(start, end, group_by=group_by, options=options))
+
+
+class Health(_SyncResource):
+    def live(self, **options: Unpack[RequestOptions]) -> HealthStatus:
+        """``GET /healthz`` (no key needed)."""
+        return self._client._call(calls.get_health(options))
+
+    def ready(self, **options: Unpack[RequestOptions]) -> ReadinessStatus:
+        """``GET /readyz``. Returns ``ok=False`` on 503 instead of raising."""
+        return self._client._call(calls.get_readiness(options))
+
+
+class IndexHandle:
+    """Operations bound to one index: ``client.index("support-articles")`` (an id or a name)."""
+
+    def __init__(self, client: BreadBowl, index: Any) -> None:
+        self._client = client
+        self.ref = calls.index_ref(index)
+
+    def get(self, **options: Unpack[RequestOptions]) -> Index:
+        return self._client.indexes.get(self.ref, **options)
+
+    def update(self, **kwargs: Any) -> Index:
+        return self._client.indexes.update(self.ref, **kwargs)
+
+    def delete(self, **kwargs: Any) -> DeleteIndexResponse:
+        return self._client.indexes.delete(self.ref, **kwargs)
+
+    def search(self, query: str | None = None, **kwargs: Any) -> SearchResponse:
+        return self._client.search(self.ref, query, **kwargs)
+
+    def upsert(self, documents: Iterable[calls.DocumentLike], **kwargs: Any) -> Operation:
+        return self._client.indexes.documents.upsert(self.ref, documents, **kwargs)
+
+    def upsert_vectors(self, doc_ids: Sequence[str], vectors: Any, **kwargs: Any) -> Operation:
+        return self._client.indexes.documents.upsert_vectors(self.ref, doc_ids, vectors, **kwargs)
+
+    def put(self, doc_id: str, **kwargs: Any) -> Operation:
+        return self._client.indexes.documents.put(self.ref, doc_id, **kwargs)
+
+    def get_document(self, doc_id: str, **kwargs: Any) -> Document:
+        return self._client.indexes.documents.get(self.ref, doc_id, **kwargs)
+
+    def list_documents(self, **kwargs: Any) -> SyncPage[DocumentSummary]:
+        return self._client.indexes.documents.list(self.ref, **kwargs)
+
+    def update_document(self, doc_id: str, **kwargs: Any) -> Document:
+        return self._client.indexes.documents.update(self.ref, doc_id, **kwargs)
+
+    def delete_document(self, doc_id: str, **kwargs: Any) -> DeleteDocumentResponse:
+        return self._client.indexes.documents.delete(self.ref, doc_id, **kwargs)
+
+    def delete_documents(self, **kwargs: Any) -> Operation:
+        return self._client.indexes.documents.delete_many(self.ref, **kwargs)
+
+    def operations(self, **kwargs: Any) -> SyncPage[Operation]:
+        return self._client.operations.list(index=self.ref, **kwargs)
+
+    def ingest(
+        self,
+        documents: Iterable[Mapping[str, Any]] | str | Path,
+        *,
+        on_progress: Callable[[IngestProgress], None] | None = None,
+        **kwargs: Any,
+    ) -> IngestResult:
+        return self._client.ingest(self.ref, documents, on_progress=on_progress, **kwargs)
 
     def __repr__(self) -> str:
-        return f"AsyncIndexHandle({self.id!r})"
-
-
-class AsyncUsageResource(_AsyncResource):
-    async def get(self) -> UsageSummary:
-        result: UsageSummary = await self._client._call(Call("getUsage", _model_parser(UsageSummary)))
-        return result
-
-
-class AsyncHealth(_AsyncResource):
-    async def live(self) -> HealthStatus:
-        result: HealthStatus = await self._client._call(Call("getHealth", _model_parser(HealthStatus)))
-        return result
-
-    async def ready(self) -> ReadinessStatus:
-        result: ReadinessStatus = await self._client._call(
-            Call("getReadiness", _readiness, accept_statuses=(503,))
-        )
-        return result
+        return f"IndexHandle({self.ref!r})"

@@ -2,7 +2,7 @@
 #
 #   tag v<version>                 breadbowl-embed (repository root)  -> PyPI "breadbowl-embed"
 #   tag sdk-python-v<version>      sdks/python                        -> PyPI "breadbowl"
-#   tag sdk-typescript-v<version>  sdks/typescript                    -> npm  "@breadbowl/embed"
+#   tag sdk-typescript-v<version>  sdks/typescript                    -> npm  "breadbowl"
 #
 # A tag publishes only when <version> equals the version inside the built package. A manual run
 # (Actions > release > Run workflow) builds, checks and tests one package and never publishes.
@@ -218,7 +218,7 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
 
-  # ---- @breadbowl/embed (TypeScript SDK, sdks/typescript) -----------------------------------------
+  # ---- breadbowl on npm (TypeScript SDK, sdks/typescript) -----------------------------------------
   sdk-typescript-build:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref_name, 'sdk-typescript-v')) ||
@@ -249,8 +249,8 @@ jobs:
         run: |
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
-          if [ "$name" != "@breadbowl/embed" ]; then
-            echo "expected the npm package @breadbowl/embed, package.json names $name"; exit 1
+          if [ "$name" != "breadbowl" ]; then
+            echo "expected the npm package breadbowl, package.json names $name"; exit 1
           fi
           if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "sdk-typescript-v$version" ]; then
             echo "tag $REF_NAME does not match the package version $version (expected sdk-typescript-v$version)"; exit 1
@@ -300,7 +300,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: npm
-      url: https://www.npmjs.com/package/@breadbowl/embed/v/${{ needs.sdk-typescript-build.outputs.version }}
+      url: https://www.npmjs.com/package/breadbowl/v/${{ needs.sdk-typescript-build.outputs.version }}
     permissions:
       id-token: write
     steps:
@@ -315,5 +315,5 @@ jobs:
           name: sdk-typescript-dist
           path: npm-dist/
       # OIDC trusted publishing: no token. Provenance is attested for public packages published this way;
-      # --provenance makes it explicit. --access public is needed for the first publish of a scoped package.
+      # --provenance makes it explicit. The package is unscoped, so it is public; --access public only says so.
       - run: npm publish "npm-dist/${{ needs.sdk-typescript-build.outputs.tarball }}" --provenance --access public

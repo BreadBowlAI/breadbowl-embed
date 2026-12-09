@@ -1,464 +1,267 @@
-"""Every operation, sync and async: method, path, query, headers, body and parsed result."""
+"""Operations: Prefer: wait (200 vs 202), waiting by long poll or polling, failed items, cancel."""
 
 from __future__ import annotations
 
-import re
-import uuid
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
-
 import pytest
 
-import breadbowl
 from breadbowl import (
     AsyncBreadBowl,
+    AsyncOperation,
     BreadBowl,
-    BreadBowlError,
-    DeleteDocumentResponse,
-    DeleteIndexResponse,
-    Document,
-    EncodeResponse,
-    HealthStatus,
-    Index,
-    Model,
-    ReadinessStatus,
-    ScoreResponse,
-    SearchResponse,
-    StoredDocument,
-    UpsertDocumentsResponse,
-    UsageSummary,
+    Operation,
+    OperationFailedError,
+    OperationFinishedError,
+    OperationTimeoutError,
 )
-from tests.conftest import API_KEY, BASE_URL, MockAPI, example
+from tests.conftest import INDEX_ID, OPERATION_ID, MockAPI, error_body, item_body, operation_body, page_body
 
-INDEX_ID = "0b8a3d0e-5c1f-4f7e-9a51-3e2d6c4b1a90"
-
-
-@dataclass
-class Case:
-    operation_id: str
-    sync: Callable[[BreadBowl], Any]
-    run_async: Callable[[AsyncBreadBowl], Any]
-    status: int
-    response: Dict[str, Any]
-    method: str
-    path: str
-    result_type: type
-    body: Optional[Dict[str, Any]] = None
-    params: Optional[Dict[str, str]] = None
-    idempotent: bool = False
-    authenticated: bool = True
-    check: Optional[Callable[[Any], None]] = None
+DOCS = [{"doc_id": "a", "text": "x"}]
+ACCEPTED = {"Location": f"/v1/operations/{OPERATION_ID}", "Retry-After": "2"}
 
 
-def _check_encode(r: EncodeResponse) -> bool:
-    assert r.data[0].tokens is not None and r.data[0].tokens[7].span == (0, 6)
-    assert r.usage.input_tokens == r.data[0].token_count == len(r.data[0].tokens) and r.instruction
-    return True
+def test_without_wait_a_202_operation_is_returned(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("queued"), 202, headers=ACCEPTED)
+    op = client.indexes.documents.upsert(INDEX_ID, DOCS)
+    assert isinstance(op, Operation) and op.status == "queued" and not op.done
+    assert "prefer" not in api.last.headers
+    assert op.meta is not None and op.meta.status_code == 202
+    assert op.meta.location == f"/v1/operations/{OPERATION_ID}" and op.meta.retry_after == 2.0
 
 
-def _check_score(r: ScoreResponse) -> bool:
-    assert [x.doc_id for x in r.results] == ["a", "b"]
-    assert r.results[0].score == pytest.approx(0.6125) and r.scoring.routing_weight == 0.75
-    return True
+def test_wait_sends_prefer_and_a_finished_operation_is_200(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("completed"), 200, headers={"Preference-Applied": "wait=30"})
+    op = client.indexes.documents.upsert(INDEX_ID, DOCS, wait=30)
+    assert api.last.headers["prefer"] == "wait=30"
+    assert op.done and op.succeeded and op.meta is not None and op.meta.preference_applied == "wait=30"
 
 
-def _check_upsert(r: UpsertDocumentsResponse) -> bool:
-    assert [d.doc_id for d in r.failed] == ["doc-2"] and r.retryable == r.failed
-    assert r.documents[0].content_sha256 and r.failed_documents == 1
-    return True
+def test_wait_that_runs_out_returns_202(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("running"), 202, headers={**ACCEPTED, "Preference-Applied": "wait=5"})
+    op = client.indexes.documents.delete_many(INDEX_ID, doc_ids=["a"], wait=5)
+    assert op.status == "running" and op.meta is not None and op.meta.status_code == 202
 
 
-CASES = [
-    Case(
-        "getHealth",
-        lambda c: c.health.live(),
-        lambda c: c.health.live(),
-        200,
-        example("getHealth"),
-        "GET",
-        "/healthz",
-        HealthStatus,
-        authenticated=False,
-        check=lambda r: r.ok is True,
-    ),
-    Case(
-        "getReadiness",
-        lambda c: c.health.ready(),
-        lambda c: c.health.ready(),
-        200,
-        example("getReadiness"),
-        "GET",
-        "/readyz",
-        ReadinessStatus,
-        authenticated=False,
-        check=lambda r: r.ok and r.model.revision,
-    ),
-    Case(
-        "listModels",
-        lambda c: c.models.list(limit=5),
-        lambda c: c.models.list(limit=5),
-        200,
-        example("listModels"),
-        "GET",
-        "/v1/models",
-        breadbowl.SyncPage,
-        params={"limit": "5"},
-        check=lambda p: isinstance(p.data[0], Model) and p.data[0].dimensions.slots == 16 and not p.has_more,
-    ),
-    Case(
-        "getModel",
-        lambda c: c.models.get("bb-embed"),
-        lambda c: c.models.get("bb-embed"),
-        200,
-        example("getModel"),
-        "GET",
-        "/v1/models/bb-embed",
-        Model,
-        check=lambda m: m.search_profile().name == m.default_search_profile and m.limits.max_top_k == 100,
-    ),
-    Case(
-        "encode",
-        lambda c: c.encode(
-            "rotate key",
-            input_type="query",
-            return_=["routing", "attention", "tokens"],
-            attention_heads="mean",
-        ),
-        lambda c: c.encode(
-            "rotate key",
-            input_type="query",
-            return_=["routing", "attention", "tokens"],
-            attention_heads="mean",
-        ),
-        200,
-        example("encode"),
-        "POST",
-        "/v1/encode",
-        EncodeResponse,
-        body={
-            "input": "rotate key",
-            "input_type": "query",
-            "return": ["routing", "attention", "tokens"],
-            "attention_heads": "mean",
-        },
-        check=_check_encode,
-    ),
-    Case(
-        "score",
-        lambda c: c.score("refund policy", [Document("a", "Refunds.", {"source": "help-center"}), "Keys."]),
-        lambda c: c.score("refund policy", [Document("a", "Refunds.", {"source": "help-center"}), "Keys."]),
-        200,
-        example("score", 200, "basic"),
-        "POST",
-        "/v1/score",
-        ScoreResponse,
-        body={
-            "query": "refund policy",
-            "documents": [
-                {"doc_id": "a", "text": "Refunds.", "metadata": {"source": "help-center"}},
-                {"doc_id": "1", "text": "Keys."},
-            ],
-        },
-        check=_check_score,
-    ),
-    Case(
-        "createIndex",
-        lambda c: c.indexes.create(
-            "production", chunking={"max_tokens": 256}, metadata_schema={"year": "number"}
-        ),
-        lambda c: c.indexes.create(
-            "production", chunking={"max_tokens": 256}, metadata_schema={"year": "number"}
-        ),
-        201,
-        example("createIndex", 201),
-        "POST",
-        "/v1/indexes",
-        Index,
-        body={"name": "production", "chunking": {"max_tokens": 256}, "metadata_schema": {"year": "number"}},
-        idempotent=True,
-        check=lambda i: i.id == INDEX_ID and i.search_profile.scoring.tau_k == 0.02,
-    ),
-    Case(
-        "listIndexes",
-        lambda c: c.indexes.list(name="production", limit=1),
-        lambda c: c.indexes.list(name="production", limit=1),
-        200,
-        example("listIndexes"),
-        "GET",
-        "/v1/indexes",
-        breadbowl.SyncPage,
-        params={"name": "production", "limit": "1"},
-        check=lambda p: p.has_more and p.next_cursor and p.data[0].name == "production",
-    ),
-    Case(
-        "getIndex",
-        lambda c: c.indexes.get(INDEX_ID),
-        lambda c: c.indexes.get(INDEX_ID),
-        200,
-        example("getIndex"),
-        "GET",
-        f"/v1/indexes/{INDEX_ID}",
-        Index,
-        check=lambda i: i.status == "ready" and i.chunking.max_tokens == 384,
-    ),
-    Case(
-        "deleteIndex",
-        lambda c: c.indexes.delete(INDEX_ID),
-        lambda c: c.indexes.delete(INDEX_ID),
-        200,
-        example("deleteIndex"),
-        "DELETE",
-        f"/v1/indexes/{INDEX_ID}",
-        DeleteIndexResponse,
-        idempotent=True,
-        check=lambda r: r.deleted and r.documents_deleted == 1204,
-    ),
-    Case(
-        "upsertDocuments",
-        lambda c: c.indexes.documents.upsert(
-            INDEX_ID,
-            [{"doc_id": "doc-1", "text": "Keys.", "metadata": {"year": 2026}}, Document("doc-2", "Refunds.")],
-        ),
-        lambda c: c.indexes.documents.upsert(
-            INDEX_ID,
-            [{"doc_id": "doc-1", "text": "Keys.", "metadata": {"year": 2026}}, Document("doc-2", "Refunds.")],
-        ),
-        200,
-        example("upsertDocuments"),
-        "POST",
-        f"/v1/indexes/{INDEX_ID}/documents",
-        UpsertDocumentsResponse,
-        body={
-            "documents": [
-                {"doc_id": "doc-1", "text": "Keys.", "metadata": {"year": 2026}},
-                {"doc_id": "doc-2", "text": "Refunds."},
-            ]
-        },
-        idempotent=True,
-        check=_check_upsert,
-    ),
-    Case(
-        "getDocument",
-        lambda c: c.indexes.documents.get(INDEX_ID, "a/b c", return_vectors=True, dtype="float32"),
-        lambda c: c.indexes.documents.get(INDEX_ID, "a/b c", return_vectors=True, dtype="float32"),
-        200,
-        example("getDocument"),
-        "GET",
-        f"/v1/indexes/{INDEX_ID}/documents/a%2Fb%20c",
-        StoredDocument,
-        params={"return_vectors": "true", "dtype": "float32"},
-        check=lambda d: d.chunks[0].text("x" * 100) == "x" * 69 and d.metadata["year"] == 2026,
-    ),
-    Case(
-        "deleteDocument",
-        lambda c: c.indexes.documents.delete(INDEX_ID, "doc-1"),
-        lambda c: c.indexes.documents.delete(INDEX_ID, "doc-1"),
-        200,
-        example("deleteDocument"),
-        "DELETE",
-        f"/v1/indexes/{INDEX_ID}/documents/doc-1",
-        DeleteDocumentResponse,
-        idempotent=True,
-        check=lambda r: r.deleted is True,
-    ),
-    Case(
-        "searchIndex",
-        lambda c: c.indexes.search(
-            INDEX_ID, "How do I rotate a key?", top_k=10, candidate_k=100, filter={"source": "docs"}
-        ),
-        lambda c: c.indexes.search(
-            INDEX_ID, "How do I rotate a key?", top_k=10, candidate_k=100, filter={"source": "docs"}
-        ),
-        200,
-        example("searchIndex"),
-        "POST",
-        f"/v1/indexes/{INDEX_ID}/search",
-        SearchResponse,
-        body={
-            "query": "How do I rotate a key?",
-            "top_k": 10,
-            "candidate_k": 100,
-            "filter": {"source": "docs"},
-        },
-        check=lambda r: r.results[1].text("y" * 5000) == "y" * (4630 - 2911) and r.search_profile,
-    ),
-    Case(
-        "getUsage",
-        lambda c: c.usage.get(),
-        lambda c: c.usage.get(),
-        200,
-        example("getUsage"),
-        "GET",
-        "/v1/usage",
-        UsageSummary,
-        check=lambda u: u.usage.input_tokens == "1834221" and u.limits.requests_per_minute == 60,
-    ),
-]
-
-IDS = [c.operation_id for c in CASES]
+@pytest.mark.parametrize("wait, header", [(0, "wait=0"), (0.2, "wait=1"), (59.5, "wait=60"), (60, "wait=60")])
+def test_wait_is_rounded_up_to_whole_seconds(
+    api: MockAPI, client: BreadBowl, wait: float, header: str
+) -> None:
+    api.add(operation_body())
+    client.operations.get(OPERATION_ID, wait=wait)
+    assert api.last.headers["prefer"] == header
 
 
-def test_cases_cover_every_operation() -> None:
-    assert sorted(IDS) == sorted(breadbowl._generated.OPERATIONS)
+@pytest.mark.parametrize("wait", [-1, 61, 3600])
+def test_wait_out_of_range_is_refused(client: BreadBowl, wait: float) -> None:
+    with pytest.raises(ValueError, match="between 0 and 60"):
+        client.indexes.documents.upsert(INDEX_ID, DOCS, wait=wait)
 
 
-def _assert_request(api: MockAPI, case: Case) -> None:
-    req = api.last
-    assert req.method == case.method
-    assert req.raw_path == case.path
-    assert req.params == (case.params or {})
-    assert req.body == case.body
-    assert req.headers["user-agent"] == f"breadbowl-python/{breadbowl.__version__}"
-    assert req.headers["accept"] == "application/json"
-    if case.authenticated:
-        assert req.headers["authorization"] == f"Bearer {API_KEY}"
-    else:
-        assert "authorization" not in req.headers
-    if case.body is not None:
-        assert req.headers["content-type"] == "application/json"
-    if case.idempotent:
-        uuid.UUID(req.headers["idempotency-key"])
-    else:
-        assert "idempotency-key" not in req.headers
+@pytest.mark.parametrize("wait", [True, "30", float("nan")])
+def test_wait_must_be_a_number(client: BreadBowl, wait: object) -> None:
+    with pytest.raises(TypeError):
+        client.operations.get(OPERATION_ID, wait=wait)  # type: ignore[arg-type]
 
 
-def _assert_result(result: Any, case: Case) -> None:
-    assert isinstance(result, case.result_type)
-    assert result.request_id == "req-test-1"
-    if case.check is not None:
-        assert case.check(result)
+def test_put_document_waits_server_side_by_default(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("completed", items=[item_body(0, "doc-1")]))
+    op = client.indexes.documents.put(INDEX_ID, "doc-1", text="hello")
+    assert "prefer" not in api.last.headers and api.last.method == "PUT"
+    assert op.items is not None and op.items[0].status == "upserted"
 
 
-@pytest.mark.parametrize("case", CASES, ids=IDS)
-def test_sync_operation(case: Case, api: MockAPI, client: BreadBowl) -> None:
-    api.add(case.response, case.status)
-    result = case.sync(client)
-    _assert_request(api, case)
-    _assert_result(result, case)
+def test_operation_wait_long_polls(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("queued"), 202, headers=ACCEPTED)
+    api.add(operation_body("running"), headers={"Preference-Applied": "wait=60"})
+    api.add(operation_body("completed"), headers={"Preference-Applied": "wait=60"})
+    op = client.indexes.documents.upsert(INDEX_ID, DOCS)
+    done = op.wait()
+    assert done.status == "completed" and done.done
+    assert [r.headers.get("prefer") for r in api.requests[1:]] == ["wait=60", "wait=60"]
+    assert api.sleeps == []  # the server held each request; no client-side sleeping
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("case", CASES, ids=IDS)
-async def test_async_operation(case: Case, api: MockAPI, aclient: AsyncBreadBowl) -> None:
-    api.add(case.response, case.status)
-    result = case.run_async(aclient)
-    result = await result
-    _assert_request(api, case)
-    if case.result_type is breadbowl.SyncPage:
-        assert isinstance(result, breadbowl.AsyncPage)
-        assert result.request_id == "req-test-1"
-    else:
-        _assert_result(result, case)
+def test_wait_caps_the_long_poll_at_the_remaining_timeout(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("completed"), headers={"Preference-Applied": "wait=10"})
+    client.operations.wait(Operation.from_dict(operation_body("running")), timeout=9.5)
+    assert api.last.headers["prefer"] == "wait=10"
 
 
-def test_meta_and_raw(api: MockAPI, client: BreadBowl) -> None:
-    body = example("deleteIndex")
-    body["future_field"] = {"x": 1}
-    api.add(body, headers={"Idempotent-Replayed": "true"})
-    res = client.indexes.delete(INDEX_ID, idempotency_key="my-key-1")
-    assert api.last.headers["idempotency-key"] == "my-key-1"
-    assert res.meta is not None and res.meta.idempotent_replayed and res.meta.idempotency_key == "my-key-1"
-    assert res.raw["future_field"] == {"x": 1}  # unknown fields survive in .raw
-    assert res.to_dict() == example("deleteIndex")
+def test_wait_falls_back_to_polling_when_the_server_does_not_hold(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("running"), headers={"Retry-After": "3"})
+    api.add(operation_body("running"))
+    api.add(operation_body("completed"))
+    op = client.operations.wait(Operation.from_dict(operation_body("running")))
+    assert op.status == "completed"
+    assert api.sleeps[0] == 3.0  # never sooner than Retry-After
+    assert len(api.sleeps) == 2 and api.sleeps[1] >= 1.0
 
 
-def test_readiness_503_is_a_result_not_an_error(api: MockAPI, client: BreadBowl) -> None:
-    api.add({"ok": False}, 503)
-    res = client.health.ready()
-    assert res.ok is False and res.model is None
-    assert len(api.requests) == 1  # probes are never retried
+def test_wait_with_poll_interval_polls_and_honours_retry_after(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("running"))
+    api.add(operation_body("running"), headers={"Retry-After": "7"})
+    api.add(operation_body("completed"))
+    first = Operation.from_dict(operation_body("queued"))
+    op = client.operations.wait(first, poll_interval=0.5)
+    assert op.status == "completed"
+    assert all("prefer" not in r.headers for r in api.requests)
+    assert api.sleeps == [0.5, 0.5, 7.0]
+
+
+def test_wait_times_out(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("running"), 200)
+    op = Operation.from_dict(operation_body("running"))
+    with pytest.raises(OperationTimeoutError) as info:
+        client.operations.wait(op, timeout=0, poll_interval=1)
+    assert info.value.operation.id == OPERATION_ID and "still running" in str(info.value)
+    assert isinstance(info.value, TimeoutError)
+
+
+def test_wait_by_id_fetches_first(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("completed"))
+    op = client.operations.wait(OPERATION_ID)
+    assert op.done and len(api.requests) == 1 and "prefer" not in api.requests[0].headers
+
+
+def test_wait_on_a_finished_operation_makes_no_request(api: MockAPI, client: BreadBowl) -> None:
+    op = Operation.from_dict(operation_body("completed"))
+    assert client.operations.wait(op) is op
+    api.add(operation_body("completed"))
+    bound = client.operations.get(OPERATION_ID)
+    assert bound.wait() is bound and len(api.requests) == 1
+
+
+def test_wait_validates_its_arguments(client: BreadBowl) -> None:
+    op = Operation.from_dict(operation_body("running"))
+    with pytest.raises(ValueError):
+        client.operations.wait(op, timeout=-1)
+    with pytest.raises(ValueError):
+        client.operations.wait(op, poll_interval=0)
+
+
+def test_refresh_and_cancel(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("running"), 202, headers=ACCEPTED)
+    api.add(operation_body("running"))
+    api.add(operation_body("cancelled", upserted=3, cancelled=7))
+    op = client.indexes.documents.upsert(INDEX_ID, DOCS)
+    assert op.refresh().status == "running"
+    cancelled = op.cancel()
+    assert api.last.path == f"/v1/operations/{OPERATION_ID}/cancel" and api.last.method == "POST"
+    assert "idempotency-key" in api.last.headers
+    assert cancelled.status == "cancelled" and cancelled.counts.cancelled == 7 and cancelled.cancel_requested
+
+
+def test_cancel_of_a_finished_operation(api: MockAPI, client: BreadBowl) -> None:
+    api.add(error_body("operation_finished", "already done", status="completed"), 409)
+    with pytest.raises(OperationFinishedError) as info:
+        client.operations.cancel(OPERATION_ID)
+    assert info.value.status == "completed"
+
+
+def test_failed_items_inline(api: MockAPI, client: BreadBowl) -> None:
+    items = [item_body(0, "a"), item_body(1, "b", "failed", "document_invalid")]
+    api.add(operation_body("completed", items=items, upserted=1, failed=1))
+    op = client.indexes.documents.upsert(
+        INDEX_ID, [{"doc_id": "a", "text": "x"}, {"doc_id": "b", "text": "y"}], wait=10
+    )
+    failed = op.failed_items()
+    assert [(i.doc_id, i.error.code if i.error else None) for i in failed] == [("b", "document_invalid")]
+    assert len(api.requests) == 1  # no paging needed
+    with pytest.raises(OperationFailedError) as info:
+        op.raise_for_failures()
+    assert info.value.failed_items == failed and "1 of 2 items failed" in str(info.value)
+    assert "b (document_invalid)" in str(info.value)
+
+
+def test_failed_items_are_paged_when_not_inline(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("completed", upserted=998, failed=3))
+    api.add(page_body([item_body(5, "e5", "failed"), item_body(9, "e9", "failed")], "c1"))
+    api.add(page_body([item_body(12, "e12", "failed")]))
+    op = client.operations.get(OPERATION_ID)
+    assert [i.doc_id for i in op.failed_items()] == ["e5", "e9", "e12"]
+    assert api.requests[1].params == {"status": "failed", "limit": "100"}
+    assert api.requests[2].params == {"status": "failed", "limit": "100", "cursor": "c1"}
+
+
+def test_raise_for_failures(api: MockAPI, client: BreadBowl) -> None:
+    ok = Operation.from_dict(operation_body("completed"))
+    assert ok.raise_for_failures() is ok and ok.succeeded
+    failed = Operation.from_dict(operation_body("failed"))
+    with pytest.raises(OperationFailedError, match="index_deleted"):
+        failed.raise_for_failures()
+
+
+def test_delete_many_by_ids_or_filter(api: MockAPI, client: BreadBowl) -> None:
+    api.add(operation_body("queued"), 202).add(operation_body("queued"), 202)
+    client.indexes.documents.delete_many(INDEX_ID, doc_ids=["a", "b"])
+    assert api.last.body == {"doc_ids": ["a", "b"]} and api.last.path.endswith("/documents/delete")
+    flt = {"field": "source", "op": "eq", "value": "old"}
+    client.indexes.documents.delete_many(INDEX_ID, filter=flt)
+    assert api.last.body == {"filter": flt}
+    with pytest.raises(ValueError):
+        client.indexes.documents.delete_many(INDEX_ID)
+    with pytest.raises(ValueError):
+        client.indexes.documents.delete_many(INDEX_ID, doc_ids=["a"], filter=flt)
+
+
+def test_update_document_modes(api: MockAPI, client: BreadBowl) -> None:
+    from tests.spec import response_body
+
+    api.add(response_body("updateDocument")).add(response_body("updateDocument"))
+    client.indexes.documents.update(INDEX_ID, "d", metadata={"year": 2027}, remove=["draft"])
+    assert api.last.method == "PATCH" and api.last.body == {"metadata": {"year": 2027}, "remove": ["draft"]}
+    client.indexes.documents.update(INDEX_ID, "d", metadata={"year": 2027}, mode="replace")
+    assert api.last.body == {"metadata": {"year": 2027}, "mode": "replace"}
+    with pytest.raises(ValueError):
+        client.indexes.documents.update(INDEX_ID, "d", mode="replace", remove=["x"])
 
 
 def test_index_handle(api: MockAPI, client: BreadBowl) -> None:
-    idx = client.index(INDEX_ID)
-    api.add(example("searchIndex")).add(example("upsertDocuments")).add(example("getDocument"))
-    api.add(example("deleteDocument")).add(example("getIndex")).add(example("deleteIndex"))
-    idx.search("q", top_k=3)
-    assert api.last.path.endswith("/search") and api.last.body == {"query": "q", "top_k": 3}
-    idx.upsert([Document("doc-1", "t")])
-    idx.get_document("doc-1")
-    idx.delete_document("doc-1")
-    assert idx.get().id == INDEX_ID
-    assert idx.delete().deleted
-    assert [r.method for r in api.requests] == ["POST", "POST", "GET", "DELETE", "GET", "DELETE"]
+    from tests.spec import response_body
+
+    handle = client.index("support-articles")
+    api.add(response_body("searchIndex"))
+    handle.search("q", top_k=3)
+    assert api.last.path == "/v1/indexes/support-articles/search" and api.last.body == {
+        "query": "q",
+        "top_k": 3,
+    }
+    api.add(operation_body("queued"), 202)
+    handle.upsert(DOCS)
+    assert api.last.path == "/v1/indexes/support-articles/documents"
+    api.add(page_body([]))
+    list(handle.operations())
+    assert api.last.params == {"index": "support-articles"}
+    assert repr(handle) == "IndexHandle('support-articles')"
+
+
+# ---------------------------------------------------------------------------- async
 
 
 @pytest.mark.anyio
-async def test_async_index_handle(api: MockAPI, aclient: AsyncBreadBowl) -> None:
-    idx = aclient.index(INDEX_ID)
-    api.add(example("searchIndex")).add(example("upsertDocuments")).add(example("getDocument"))
-    api.add(example("deleteDocument")).add(example("getIndex")).add(example("deleteIndex"))
-    await idx.search("q")
-    await idx.upsert([Document("doc-1", "t")])
-    await idx.get_document("doc-1")
-    await idx.delete_document("doc-1")
-    await idx.get()
-    await idx.delete()
-    assert len(api.requests) == 6
-
-
-def test_api_key_from_env(monkeypatch: pytest.MonkeyPatch, api: MockAPI) -> None:
-    import httpx
-
-    monkeypatch.setenv("BREADBOWL_API_KEY", "from-env")
-    monkeypatch.setenv("BREADBOWL_BASE_URL", "https://self-hosted.example:8080/")
-    c = BreadBowl(http_client=httpx.Client(transport=httpx.MockTransport(api.handler)))
-    api.add(example("getUsage"))
-    c.usage.get()
-    assert api.last.headers["authorization"] == "Bearer from-env"
-    assert c.base_url == "https://self-hosted.example:8080"
-
-
-def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BREADBOWL_API_KEY", raising=False)
-    with pytest.raises(BreadBowlError, match="BREADBOWL_API_KEY"):
-        BreadBowl()
-
-
-def test_default_base_url_comes_from_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("BREADBOWL_BASE_URL", raising=False)
-    assert BreadBowl("k").base_url == breadbowl.DEFAULT_BASE_URL.rstrip("/")
-    assert re.match(r"^https?://", breadbowl.DEFAULT_BASE_URL)
-
-
-def test_client_side_argument_checks(client: BreadBowl) -> None:
-    with pytest.raises(ValueError, match="index_id"):
-        client.indexes.get("")
-    with pytest.raises(ValueError, match="doc_id"):
-        client.indexes.documents.delete(INDEX_ID, "")
-    with pytest.raises(TypeError, match="sequence"):
-        client.indexes.documents.upsert(INDEX_ID, Document("a", "b"))  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Document"):
-        client.score("q", [42])  # type: ignore[list-item]
-    with pytest.raises(ValueError):
-        client.indexes.documents.upsert(
-            INDEX_ID, [{"doc_id": "a", "text": "b", "metadata": {"x": float("nan")}}]
-        )
-
-
-def test_default_headers_and_with_options(api: MockAPI, client: BreadBowl) -> None:
-    import httpx
-
-    c = BreadBowl(
-        "k",
-        base_url=BASE_URL,
-        default_headers={"X-Trace": "1"},
-        http_client=httpx.Client(transport=httpx.MockTransport(api.handler)),
-    )
-    api.add(example("getUsage"))
-    c.with_options(timeout=5.0, max_retries=0).usage.get()
-    assert api.last.headers["x-trace"] == "1"
-    assert c.with_options(max_retries=0).max_retries == 0 and c.max_retries == 2
-
-
-def test_context_managers() -> None:
-    with BreadBowl("k") as c:
-        assert not c._http.is_closed
-    assert c._http.is_closed
+async def test_async_operation_wait_and_failures(api: MockAPI, aclient: AsyncBreadBowl) -> None:
+    api.add(operation_body("queued"), 202, headers=ACCEPTED)
+    api.add(operation_body("completed", upserted=1, failed=1), headers={"Preference-Applied": "wait=60"})
+    api.add(page_body([item_body(1, "b", "failed")]))
+    op = await aclient.indexes.documents.upsert(INDEX_ID, DOCS)
+    assert isinstance(op, AsyncOperation)
+    done = await op.wait(timeout=120)
+    assert done.done and api.requests[1].headers["prefer"] == "wait=60"
+    with pytest.raises(OperationFailedError) as info:
+        await done.raise_for_failures()
+    assert [i.doc_id for i in info.value.failed_items] == ["b"]
 
 
 @pytest.mark.anyio
-async def test_async_context_manager() -> None:
-    async with AsyncBreadBowl("k") as c:
-        assert not c._http.is_closed
-    assert c._http.is_closed
+async def test_async_polling_timeout_and_cancel(api: MockAPI, aclient: AsyncBreadBowl) -> None:
+    api.add(operation_body("running"), headers={"Retry-After": "4"})
+    api.add(operation_body("completed"))
+    op = await aclient.operations.wait(AsyncOperation.from_dict(operation_body("running")), poll_interval=1)
+    assert op.done and api.sleeps == [1.0, 4.0]
+    with pytest.raises(OperationTimeoutError):
+        await aclient.operations.wait(AsyncOperation.from_dict(operation_body("running")), timeout=0)
+    api.add(operation_body("cancelled"))
+    cancelled = await op.cancel()
+    assert cancelled.status == "cancelled" and api.last.path.endswith("/cancel")
+    api.add(operation_body("running")).add(operation_body("running"))
+    refreshed = await (await aclient.operations.get(OPERATION_ID, wait=1)).refresh()
+    assert refreshed.status == "running"
