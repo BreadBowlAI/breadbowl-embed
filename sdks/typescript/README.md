@@ -1,4 +1,6 @@
-# @breadbowl/embed
+# breadbowl
+
+**The TypeScript/JavaScript API client** (npm `breadbowl`) for the hosted BreadBowl Embed API. To run the models on your own machine instead, use the local Python library [`breadbowl-embed`](https://github.com/BreadBowlAI/breadbowl-embed#readme); the Python API client is [`breadbowl` for Python](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python).
 
 TypeScript client for the BreadBowl Embed API: encoding, reranking, managed indexes, search,
 background operations and bulk ingestion, including the model's raw data:
@@ -12,13 +14,11 @@ The client has no runtime dependencies and uses `fetch`. It runs on Node 18+, Bu
 modern browsers, and ships as ESM and CJS with type declarations. Its types are generated from the
 OpenAPI contract.
 
-This package is the HTTP client for the API. The model itself (to run it on your own machine) is
-the Python library `breadbowl-embed` at the root of the same repository. The source of this SDK
-is [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript)
+The source of this SDK is [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript)
 in [BreadBowlAI/breadbowl-embed](https://github.com/BreadBowlAI/breadbowl-embed).
 
 ```bash
-npm install @breadbowl/embed
+npm install breadbowl
 ```
 
 Until the package is published on npm, build it from the repository and install the tarball
@@ -27,15 +27,17 @@ Until the package is published on npm, build it from the repository and install 
 ```bash
 git clone https://github.com/BreadBowlAI/breadbowl-embed.git
 cd breadbowl-embed/sdks/typescript
-pnpm install && pnpm run build && npm pack     # writes breadbowl-embed-0.2.0.tgz
+pnpm install && pnpm run build && npm pack     # writes breadbowl-0.2.0.tgz
 # then, in your project:
-npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-embed-0.2.0.tgz
+npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-0.2.0.tgz
 ```
 
-**Version 0.2.0 targets the hosted API of release 1.3**
-([`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml),
-`info.version` 1.3.0, paths under `/v1`). It does not talk to the legacy pre-release deployment,
-which 0.1.x was built for.
+**Compatibility.** 0.2.x of this client and of the Python client `breadbowl` (the same minor
+version covers the same contract) are generated from
+[`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml), the public
+contract of the hosted API, release 1.3 (`info.version` 1.3.0, paths under `/v1`), including the
+402 `insufficient_credit` response. `SPEC_VERSION` and `SPEC_SHA256` identify that copy at run
+time. It does not work with the retired pre-release API that 0.1.x was built for.
 
 > [!WARNING]
 > **Never put an account API key in a browser bundle.** Anyone who opens the page can read it and
@@ -47,7 +49,7 @@ which 0.1.x was built for.
 ## Quickstart
 
 ```ts
-import { BreadBowl } from '@breadbowl/embed';
+import { BreadBowl } from 'breadbowl';
 
 const client = new BreadBowl(); // BREADBOWL_API_KEY (Node, Bun, Deno); or { apiKey: '...' }
 
@@ -74,14 +76,14 @@ const hits = await client.search('support-articles', {
 for (const h of hits.results) console.log(h.doc_id, h.score, h.text);
 ```
 
-Deno: `import { BreadBowl } from 'npm:@breadbowl/embed';`
+Deno: `import { BreadBowl } from 'npm:breadbowl';`
 
 Options: `new BreadBowl({ apiKey, baseURL, timeoutMs, maxRetries, maxRetryWaitMs, fetch, defaultHeaders })`.
 `baseURL` defaults to `BREADBOWL_BASE_URL`, else `https://embed.breadbowl.ai` (`DEFAULT_BASE_URL`).
 For a self-hosted server: `new BreadBowl({ apiKey, baseURL: 'http://localhost:8080' })`.
 
 Request and response fields use the wire names (`input_type`, `top_k`, `doc_id`, ...), and the
-types are the generated contract types (`import type { SearchResponse, components } from '@breadbowl/embed'`).
+types are the generated contract types (`import type { SearchResponse, components } from 'breadbowl'`).
 Options the SDK adds, and query parameters, are camelCase (`docIdPrefix`, `encodingFormat`,
 `groupBy`, `timeoutMs`).
 
@@ -91,7 +93,7 @@ An index is addressed by its id (`idx_...`) or its name wherever an index is tak
 ## Encode and tensors
 
 ```ts
-import { decodeTensor } from '@breadbowl/embed';
+import { decodeTensor } from 'breadbowl';
 
 const out = await client.encode({
   input: ['Keys can be rotated from the dashboard.'],
@@ -188,7 +190,7 @@ Writes to an index run in the background as operations. `upsert` (up to the mode
 - A finished operation of at most 100 items carries its `items` inline.
 
 ```ts
-import { isFinished } from '@breadbowl/embed';
+import { isFinished } from 'breadbowl';
 
 let op = await client.indexes.documents.upsert('support-articles', documents, { wait: 10 });
 op.meta.status; // 200 (finished) or 202 (still running)
@@ -259,10 +261,10 @@ await client.ingest('support-articles', docs, {
 });
 ```
 
-On Node, `@breadbowl/embed/node` reads JSONL files and keeps the checkpoint in a file:
+On Node, `breadbowl/node` reads JSONL files and keeps the checkpoint in a file:
 
 ```ts
-import { ingestJsonl, readJsonl, FileCheckpoint } from '@breadbowl/embed/node';
+import { ingestJsonl, readJsonl, FileCheckpoint } from 'breadbowl/node';
 
 // One {"doc_id", "text", "metadata"} object per line. Run it again after a crash or Ctrl-C and
 // it continues from docs.jsonl.checkpoint.json.
@@ -279,7 +281,7 @@ stored, so the text does not have to be sent. They must be in the index's repres
 (`index.representation.id`); the API rejects others with `RepresentationMismatchError`.
 
 ```ts
-import { queryVectors, precomputedChunk } from '@breadbowl/embed';
+import { queryVectors, precomputedChunk } from 'breadbowl';
 
 const index = await client.indexes.get('support-articles');
 const representation_id = index.representation.id;
@@ -351,7 +353,7 @@ strings index UTF-16 code units, so `text.slice(start, end)` is wrong once the t
 emoji or another character outside the BMP. Use the helpers:
 
 ```ts
-import { CodePointIndex, tokenSpans, sliceCodePoints } from '@breadbowl/embed';
+import { CodePointIndex, tokenSpans, sliceCodePoints } from 'breadbowl';
 
 const idx = new CodePointIndex(text);      // build once per text
 idx.slice(hit.char_start!, hit.char_end!); // the hit's chunk of your own copy of the document
@@ -382,7 +384,7 @@ with these merged spans**, never with per-token offsets. Per-token weights stay 
 ## Explaining a score
 
 ```ts
-import { tokenAttribution, explanationScores } from '@breadbowl/embed';
+import { tokenAttribution, explanationScores } from 'breadbowl';
 
 const query = 'refund policy';
 const doc = 'Refunds accepted.';
@@ -441,7 +443,7 @@ An unknown `code` maps to its status class. Failures without a response throw
 `ingest` adds `IngestError`. All of them extend `BreadBowlError`.
 
 ```ts
-import { QuotaExceededError, RequestValidationError } from '@breadbowl/embed';
+import { QuotaExceededError, RequestValidationError } from 'breadbowl';
 
 try {
   await client.indexes.documents.upsert('support-articles', documents);
@@ -503,7 +505,7 @@ const client = new BreadBowl({ apiKey: null, baseURL: '/api/bb' }); // your prox
 
 With `apiKey: null` no `Authorization` header is sent. The main entry point uses only web APIs
 (`fetch`, `AbortController`, `TextEncoder`, `atob`/`btoa`, and `crypto.subtle` and
-`Float16Array` when present), so it works with any bundler; `@breadbowl/embed/node` is the only
+`Float16Array` when present), so it works with any bundler; `breadbowl/node` is the only
 part that needs Node. The client refuses an API key in a page unless
 `dangerouslyAllowBrowser: true`, and never reads `BREADBOWL_API_KEY` or `BREADBOWL_BASE_URL`
 there.

@@ -1,5 +1,5 @@
 /// <reference types="node" />
-// Node-only helpers (`@breadbowl/embed/node`): read documents from a JSONL file and keep an
+// Node-only helpers (`breadbowl/node`): read documents from a JSONL file and keep an
 // ingest checkpoint in a file, so a large load can be stopped and resumed. The main entry point
 // has no Node dependency; this one uses node:fs. It imports only types from the rest of the SDK,
 // so the CommonJS build does not carry a second copy of the SDK's classes.

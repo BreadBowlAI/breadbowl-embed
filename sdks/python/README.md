@@ -1,6 +1,8 @@
 # breadbowl
 
-Python client and command line for the hosted BreadBowl Embed API, version 2: encoding,
+**The Python API client** (PyPI `breadbowl`) for the hosted BreadBowl Embed API. To run the models on your own machine instead, use the local library [`breadbowl-embed`](https://github.com/BreadBowlAI/breadbowl-embed#readme); the TypeScript/JavaScript API client is [`breadbowl` on npm](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript).
+
+Python client and command line for the hosted BreadBowl Embed API, release 1.3: encoding,
 reranking, managed indexes, bulk ingestion and search. The model is open, so the API also returns
 its raw data (routing and value slots, slot→token attention, tokens with character offsets) and
 accepts vectors you computed yourself. This SDK decodes that data and moves it in both directions.
@@ -18,9 +20,7 @@ accepts vectors you computed yourself. This SDK decodes that data and moves it i
 
 The dependencies are `httpx` and `anyio`. numpy, torch and the model library are optional.
 
-`breadbowl` (this package, import `breadbowl`) is the HTTP client. To run the model on your own
-machine, use the `breadbowl-embed` library (import `breadbowl_embed`) from the root of the same
-repository. The source of this SDK is
+The source of this SDK is
 [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) in
 [BreadBowlAI/breadbowl-embed](https://github.com/BreadBowlAI/breadbowl-embed).
 
@@ -33,10 +33,12 @@ pip install "breadbowl[embed] @ git+..."   # the library bridge (pulls in torch)
 Once the package is published on PyPI: `pip install breadbowl` (or `"breadbowl[numpy]"`,
 `"breadbowl[embed]"`). Python 3.12 or newer.
 
-**Version 0.2.0 targets the hosted API of release 1.3**
-([`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml),
-`info.version` 1.3.0, paths under `/v1`). It does not talk to the legacy pre-release deployment,
-which 0.1.x was built for.
+**Compatibility.** 0.2.x of this client and of the TypeScript client `breadbowl` (the same minor
+version covers the same contract) are generated from
+[`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml), the public
+contract of the hosted API, release 1.3 (`info.version` 1.3.0, paths under `/v1`), including the
+402 `insufficient_credit` response. `breadbowl.SPEC_VERSION` reports that version at run time. It
+does not work with the retired pre-release API that 0.1.x was built for.
 See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## Quickstart

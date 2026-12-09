@@ -1,5 +1,5 @@
 {
-  "name": "@breadbowl/embed",
+  "name": "breadbowl",
   "version": "0.2.0",
   "description": "TypeScript client for the BreadBowl Embed HTTP API: encoding, reranking, managed indexes, search, operations and bulk ingestion, with the models' raw slot data.",
   "license": "Apache-2.0",

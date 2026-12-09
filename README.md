@@ -1,5 +1,7 @@
 # BreadBowl Embed
 
+**This is `breadbowl-embed`, the local library:** it runs BreadBowl Embed models on your own machine with PyTorch. To call the hosted API instead, use the API client `breadbowl` for [Python](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) or [TypeScript/JavaScript](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript).
+
 **Encode once. Retrieve and rerank from the same stored representation.**
 
 BreadBowl represents each passage as 16 routing–value slots. Routing vectors find relevant information; the query then reads a weighted combination of stored values to refine the ranking. This lets future queries use cached document representations without another backbone pass over the candidate text or a separate cross-encoder.
@@ -16,9 +18,9 @@ This repository contains the model implementation and local research tools, and 
 |---|---|---|
 | `breadbowl-embed` (Python, `import breadbowl_embed`) | Run the model yourself: encode, score, index and search locally with PyTorch. The rest of this README is about this package. | repository root ([`src/breadbowl_embed`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/src/breadbowl_embed)) |
 | `breadbowl` (Python, `import breadbowl`) | Call the hosted BreadBowl Embed API (`bb-embed`, release 1.3) over HTTP. Depends only on `httpx`; no model, no PyTorch. | [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) |
-| `@breadbowl/embed` (TypeScript/JavaScript) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
+| `breadbowl` (TypeScript/JavaScript, npm) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
 
-The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). Each SDK's README has its install and test commands.
+The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). 0.2.x of both clients covers the same contract. Each SDK's README has its install and test commands.
 
 ## Install
 
@@ -211,8 +213,10 @@ A release directory holds `config.json` (architecture, text formats, default ins
 
 Schema 2 configs add a `release` section: architecture name (`qkv-slot-encoder`), licence, weights sha256, and the Hugging Face repository and revision name the release is published under. The repository and revision are set at publish time (`breadbowl-embed release ...`, or `--repository`/`--revision` on export); a revision recorded this way is a name such as a tag, because a file cannot contain the commit hash of the commit that adds it. `model.info()` reports all of these plus `loaded_revision`, the commit actually loaded when the model came from the Hub, the release identity (`release_id`) and the compute dtype. `from_pretrained` builds a release through the model family registered for its architecture name; a release of an architecture this version does not know fails with `UnknownArchitectureError`, which names it (upgrade the library). Release metadata is outside the representation identity: setting it, or re-exporting a schema-1 release as schema 2, keeps the identity. Schema 1 releases (v1.2-preview, the first v1.3 export) still load; their `info()` shows the architecture name and the weights sha256 from the manifest, and no licence or repository.
 
-- **v1.3 (step 5152)**: float32 weights (3.0 GB). The backbone is the text model only: the Qwen3.5 vision tower is not exported because a text-only forward pass is numerically identical. The training-only `<jepa_mask>` token is not exported, so literal "<jepa_mask>" in user text is ordinary text. `dtype="bfloat16"` or `"float16"` loads a cast copy, casting each tensor while it is read (about 2.1 GiB peak for bfloat16 on CPU); float32 loads memory-map the weights file. The compute dtype is part of the representation identity, so representations from different dtypes are never mixed.
-- **v1.2-preview (step 4000)**: loads unchanged (mixed bf16/float32 weights, multimodal backbone config, sentinel kept).
+This library (0.3.x) loads releases of the `qkv-slot-encoder` architecture; any other architecture fails with `UnknownArchitectureError`. Supported releases, by Hugging Face revision (later commits on the Hub change only the model card):
+
+- **v1.3 (step 5152)**: [`dotproductx/breadbowl-embed-v1.3`](https://huggingface.co/dotproductx/breadbowl-embed-v1.3) at revision `f8a0f79c999b7b7ac112f9f46438971742547efd` (the release commit; the tag `v1.3.0` holds the same files). Float32 weights (3.0 GB). The backbone is the text model only: the Qwen3.5 vision tower is not exported because a text-only forward pass is numerically identical. The training-only `<jepa_mask>` token is not exported, so literal "<jepa_mask>" in user text is ordinary text. `dtype="bfloat16"` or `"float16"` loads a cast copy, casting each tensor while it is read (about 2.1 GiB peak for bfloat16 on CPU); float32 loads memory-map the weights file. The compute dtype is part of the representation identity, so representations from different dtypes are never mixed.
+- **v1.2-preview (step 4000)**: [`dotproductx/breadbowl-embed-v1.2-preview`](https://huggingface.co/dotproductx/breadbowl-embed-v1.2-preview) at revision `d55da971bc24b896a441b3ad466f2dc5d6178d73`. It loads unchanged (mixed bf16/float32 weights, multimodal backbone config, sentinel kept).
 
 Use `vectors.save("new-directory")` and `Embeddings.load(...)` to cache representations without an index. Saved files use Safetensors and checksum manifests. Model and dtype identifiers prevent accidental mixing of incompatible cached representations. These identifiers are compatibility checks, not signatures from a trusted publisher.
 

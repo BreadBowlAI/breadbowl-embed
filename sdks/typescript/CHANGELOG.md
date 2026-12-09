@@ -25,7 +25,7 @@ Added:
   `concurrency` operations in flight, deterministic SHA-256 idempotency keys per batch,
   checkpoints (`onCheckpoint`, `resumeFrom`), progress events, failed items by input position,
   abort, and patience with a full queue. `IngestError` carries the checkpoint to resume from.
-- `@breadbowl/embed/node`: `readJsonl`, `FileCheckpoint` and `ingestJsonl` (resumable JSONL
+- `breadbowl/node`: `readJsonl`, `FileCheckpoint` and `ingestJsonl` (resumable JSONL
   ingest with a checkpoint file).
 - Precomputed vectors: `queryVectors` for search and `precomputedChunk` for upserts.
   `encodeTensor(values, { shape, axes, dtype, encoding })` now takes nested arrays, typed arrays
@@ -46,6 +46,8 @@ Added:
 
 Changed:
 
+- The npm package is now `breadbowl`, the same name as the Python client (it was
+  `@breadbowl/embed`, under which nothing was published). The Node helpers are `breadbowl/node`.
 - `score` is now `rerank` (`RerankRequest`, `RerankResponse`); results are identified by
   `index` and `id`.
 - `usage.get` is now `usage.summary`; counters are under `meters`.

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `v<version>` | library (repository root) | PyPI `breadbowl-embed` | `pypi` |
 | `sdk-python-v<version>` | Python SDK (`sdks/python`) | PyPI `breadbowl` | `pypi-sdk-python` |
-| `sdk-typescript-v<version>` | TypeScript SDK (`sdks/typescript`) | npm `@breadbowl/embed` | `npm` |
+| `sdk-typescript-v<version>` | TypeScript SDK (`sdks/typescript`) | npm `breadbowl` | `npm` |
 
 A tag publishes only if `<version>` is exactly the version inside the built package (`pyproject.toml` and `breadbowl_embed/_version.py` for the library, `sdks/python/pyproject.toml`, `sdks/typescript/package.json`); otherwise the build job fails before anything is uploaded. Each publish job runs only after the package's build, `twine check` / `npm pack` and test jobs pass. A manual run (Actions → release → Run workflow → package) builds, checks and tests one package and never publishes; use it to rehearse a release.
 
@@ -40,11 +40,11 @@ A pending publisher does not reserve the name: if someone else registers the pro
 
 After the first release, in each project's settings, check that the trusted publisher is listed and that no API tokens are needed.
 
-## 3. npm: trusted publisher for `@breadbowl/embed`
+## 3. npm: trusted publisher for `breadbowl`
 
-1. The `@breadbowl` scope must exist and belong to you: create the npm organization `breadbowl` (npmjs.com → Add Organization) if it does not.
-2. npm configures trusted publishers in a package's settings, so the package may need to exist first. The npm documentation does not describe the very first publish; if the package settings page is not available for a never-published name, publish `0.1.0` once by hand from a clean checkout with 2FA (`cd sdks/typescript && pnpm install --frozen-lockfile && pnpm run build && npm publish --access public`), then continue. Check whether npm has added a pending-publisher option before doing this.
-3. npmjs.com → package `@breadbowl/embed` → Settings → Trusted Publisher → GitHub Actions:
+1. The package is unscoped, so no npm organization is needed. The npm account that publishes it first owns the name: use an account you control, with 2FA, and add maintainers (or an organization) afterwards.
+2. npm configures trusted publishers in a package's settings, so the package may need to exist first. The npm documentation does not describe the very first publish; if the package settings page is not available for a never-published name, publish `0.2.0` once by hand with 2FA from a clean checkout of the commit you will tag `sdk-typescript-v0.2.0` (`cd sdks/typescript && pnpm install --frozen-lockfile && pnpm run build && npm publish --access public`), then continue. Never publish a 0.1.x: it is the client of the retired pre-release API. The workflow's publish job for `sdk-typescript-v0.2.0` then fails because the version exists; trusted publishing takes over from the next version. Check whether npm has added a pending-publisher option before doing this.
+3. npmjs.com → package `breadbowl` → Settings → Trusted Publisher → GitHub Actions:
    - Organization or user: `BreadBowlAI`
    - Repository: `breadbowl-embed`
    - Workflow filename: `release.yml`
@@ -59,7 +59,7 @@ Trusted publishing needs npm 11.5.1 or newer and Node 22.14 or newer; the workfl
 
 1. Update the version (and changelog) in the package, merge to `main`.
 2. Optional rehearsal: Actions → release → Run workflow → choose the package.
-3. Tag the release commit and push the tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
+3. Tag the release commit and push the tag, e.g. `git tag sdk-python-v0.2.0 && git push origin sdk-python-v0.2.0`.
 4. Approve the publish job if the environment requires reviewers.
 
 For the library, docs/releasing.md covers the model weights, which are published separately on Hugging Face.
