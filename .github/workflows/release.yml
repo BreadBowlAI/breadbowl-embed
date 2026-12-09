@@ -316,4 +316,5 @@ jobs:
           path: npm-dist/
       # OIDC trusted publishing: no token. Provenance is attested for public packages published this way;
       # --provenance makes it explicit. The package is unscoped, so it is public; --access public only says so.
-      - run: npm publish "npm-dist/${{ needs.sdk-typescript-build.outputs.tarball }}" --provenance --access public
+      # The leading ./ matters: without it npm reads "npm-dist/<file>" as the GitHub shorthand owner/repo.
+      - run: npm publish "./npm-dist/${{ needs.sdk-typescript-build.outputs.tarball }}" --provenance --access public
