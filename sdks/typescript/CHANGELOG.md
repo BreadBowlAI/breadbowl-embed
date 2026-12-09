@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+No code changes. The first release published from GitHub Actions through npm trusted publishing,
+so it carries a provenance attestation; 0.2.0 was published by hand and has none.
+
 ## 0.2.0
 
 **Breaking: targets the hosted API of release 1.3** (`sdks/openapi/bb-embed.v1.yaml`,
