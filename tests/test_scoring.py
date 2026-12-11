@@ -1,8 +1,14 @@
+import base64
 import math
+
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from breadbowl_embed import Embeddings, ScoringConfig, explain, score, score_routing
+from conftest import conformance_tool, read_conformance
+
+from breadbowl_embed import Embeddings, Index, ScoringConfig, explain, score, score_routing
+from breadbowl_embed.retrieval import quantize
 
 
 @pytest.mark.parametrize("batches", [(8, 128), (1, 3), (2, 1)])
@@ -107,3 +113,118 @@ def test_incompatible_representations_fail():
         score(q, d)
     with pytest.raises(ValueError):
         ScoringConfig(tau_v=float("nan"))
+
+
+# ---- conformance/scoring.json (shared with the SDKs, the hosted service and IMX) -------------------
+SCORING = read_conformance("scoring.json")
+needs_scoring = pytest.mark.skipif(SCORING is None, reason="conformance/scoring.json is not available")
+SCORE_NAMES = {"routing_score": "routing", "value_score": "value", "score": "combined"}  # contract -> Scores
+CASES = [(s, c) for s in SCORING["sets"] for c in s["cases"]] if SCORING else []
+
+
+def _array(tensor: dict) -> np.ndarray:
+    """A little-endian base64 tensor of the fixture (float32 or float16, or int8 in the same form)."""
+    assert tensor["encoding"] == "base64" and tensor["byte_order"] == "little"
+    dtype = {"float32": "<f4", "float16": "<f2", "int8": "<i1"}[tensor["dtype"]]
+    raw = base64.b64decode(tensor["data"], validate=True)
+    return np.frombuffer(raw, dtype=dtype).reshape(tensor["shape"]).astype(tensor["dtype"])
+
+
+def _embeddings(items: list, kind: str) -> Embeddings:
+    return Embeddings(torch.from_numpy(np.stack([_array(item["routing"]) for item in items]).astype(np.float32)),
+                      torch.from_numpy(np.stack([_array(item["value"]) for item in items]).astype(np.float32)),
+                      "conformance", kind)
+
+
+def _documents(fixture_set: dict, storage: str) -> Embeddings:
+    """A set's documents as `storage` holds them, read back as the library reads them."""
+    documents = _embeddings(fixture_set["documents"], "document")
+    if storage == "float16":
+        return _embeddings([d["float16"] for d in fixture_set["documents"]], "document")
+    if storage == "int8":
+        index = Index(documents, [str(i) for i in range(len(documents))], storage="int8")
+        positions = range(len(documents))
+        return Embeddings(index.routing_vectors(positions), index.value_vectors(positions),
+                          documents.representation_id, "document")
+    assert storage == "float32"
+    return documents
+
+
+def _config(parameters: dict) -> ScoringConfig:
+    assert parameters["routing_weight"] + parameters["value_weight"] == 1
+    return ScoringConfig(qk_mode=parameters["routing_aggregation"], tau_k=parameters["tau_k"],
+                         tau_v=parameters["tau_v"], value_mix=parameters["value_weight"])
+
+
+@needs_scoring
+def test_scoring_fixture_is_current():
+    """conformance/scoring.json is what tools/make_conformance.py writes from the vectors it holds."""
+    tool = conformance_tool()
+    assert tool.fixture_matches(SCORING, tool.build_scoring())
+
+
+@needs_scoring
+def test_storage_reproduces_the_fixture_byte_for_byte():
+    """float16 and int8 storage of the v1.3 set, from its float32 vectors, as an Index stores them."""
+    fixture_set = SCORING["sets"][0]
+    documents = _embeddings(fixture_set["documents"], "document")
+    stored = quantize(documents, "int8")
+    for i, document in enumerate(fixture_set["documents"]):
+        for name in ("routing", "value", "value_scale"):
+            expected = _array(document["int8"][name])
+            assert stored[name][i].dtype == expected.dtype
+            assert stored[name][i].tobytes() == expected.tobytes(), (i, name)
+        for name in ("routing", "value"):
+            expected = _array(document["float16"][name])
+            assert getattr(documents, name)[i].numpy().astype(np.float16).tobytes() == expected.tobytes(), (i, name)
+    index = Index(documents, [str(i) for i in range(len(documents))], storage="int8")
+    positions = range(len(documents))
+    assert np.array_equal(index.routing_vectors(positions).numpy(), stored["routing"].astype(np.float32))
+    assert np.array_equal(index.value_vectors(positions).numpy(),
+                          stored["value"].astype(np.float32) * stored["value_scale"][..., None])
+
+
+@needs_scoring
+@pytest.mark.parametrize(("fixture_set", "case"), CASES, ids=[f"{s['name']} | {c['name']}" for s, c in CASES])
+def test_scoring_reproduces_the_fixture(fixture_set, case):
+    """The library's float32 scoring, routing-only scoring and explanations agree within the fixture's tolerance."""
+    queries, documents = _embeddings(fixture_set["queries"], "query"), _documents(fixture_set, case["storage"])
+    config, tolerance = _config(SCORING["scoring"][case["scoring"]]), SCORING["tolerance"]["score"]
+    scores = score(queries, documents, config=config)
+    for name, field in SCORE_NAMES.items():
+        expected = torch.tensor(case[name], dtype=torch.float64)
+        assert expected.shape == (len(queries), len(documents))
+        torch.testing.assert_close(getattr(scores, field).double(), expected, rtol=0, atol=tolerance)
+    torch.testing.assert_close(score_routing(queries, documents, config=config).double(),
+                               torch.tensor(case["routing_score"], dtype=torch.float64), rtol=0, atol=tolerance)
+    for i, row in enumerate(explain(queries, documents, config=config)):
+        for j, e in enumerate(row):
+            for name in SCORE_NAMES:
+                assert getattr(e, name) == pytest.approx(case[name][i][j], abs=tolerance)
+
+
+@needs_scoring
+def test_scoring_fixture_names_what_it_pins():
+    from breadbowl_embed import Representation
+    assert SCORING["version"] == 1 and SCORING["tolerance"] == {"score": 1e-5}
+    assert set(SCORING["scoring"]) == {"logmeanexp", "max"}
+    for name, parameters in SCORING["scoring"].items():
+        assert parameters["routing_aggregation"] == name
+        _config(parameters)  # valid for the library
+    assert SCORING["int8_layout"]["name"] == "int8"
+    assert set(SCORING["storages"]) == {"float32", "float16", "int8"}
+    real, *synthetic = SCORING["sets"]
+    assert real["name"] == real["model"]["id"] == "breadbowl-embed-v1.3"
+    assert real["representation"]["model_representation_id"] == real["model"]["model_representation_id"]
+    assert Representation.from_dict(real["representation"]).stored_dtype == "float32"
+    assert {(c["scoring"], c["storage"]) for c in real["cases"]} == {
+        (a, s) for a in ("logmeanexp", "max") for s in ("float32", "float16", "int8")}
+    assert len(synthetic) == 4
+    for fixture_set in synthetic:
+        assert fixture_set["model"] is None and fixture_set["representation"] is None
+        assert {(c["scoring"], c["storage"]) for c in fixture_set["cases"]} == {
+            ("logmeanexp", "float32"), ("max", "float32")}
+        for document in fixture_set["documents"]:  # float16-exact, so float16 storage changes no score
+            for name in ("routing", "value"):
+                values = _array(document[name])
+                assert np.array_equal(values.astype(np.float16).astype(np.float32), values)

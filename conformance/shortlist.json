@@ -1,0 +1,752 @@
+{
+  "$comment": "Conformance cases for the document shortlist of the routing_slot_hits search profile. Each case gives, per query slot, its hits (chunk, cosine). A chunk's shortlist_score is the mean over query slots of its best hit in that slot, a slot without a hit counting -1; query_slots_hit counts the slots with a hit. expected lists the best `shortlist` chunks by shortlist_score, best first (no two within 1e-6). Implementations must agree within tolerance.shortlist_score. Written by tools/make_conformance.py shortlist with breadbowl_embed._search.rank_documents_from_slot_hits.",
+  "version": 1,
+  "generated_with": {
+    "breadbowl_embed": "0.3.0",
+    "numpy": "2.5.5"
+  },
+  "tolerance": {
+    "shortlist_score": 1e-09
+  },
+  "cases": [
+    {
+      "name": "missing-slots-count-minus-one",
+      "description": "c hits every query slot weakly; a hits two slots strongly and misses two; b's repeated hits keep only the best.",
+      "query_slots": 4,
+      "hits": [
+        [
+          {
+            "chunk": "a",
+            "score": 0.8999999761581421
+          },
+          {
+            "chunk": "b",
+            "score": 0.5
+          },
+          {
+            "chunk": "b",
+            "score": 0.699999988079071
+          },
+          {
+            "chunk": "c",
+            "score": 0.20000000298023224
+          }
+        ],
+        [
+          {
+            "chunk": "a",
+            "score": 0.800000011920929
+          },
+          {
+            "chunk": "c",
+            "score": 0.25
+          }
+        ],
+        [
+          {
+            "chunk": "b",
+            "score": 0.6000000238418579
+          },
+          {
+            "chunk": "c",
+            "score": 0.30000001192092896
+          }
+        ],
+        [
+          {
+            "chunk": "c",
+            "score": 0.10000000149011612
+          }
+        ]
+      ],
+      "shortlist": 3,
+      "expected": [
+        {
+          "chunk": "c",
+          "shortlist_score": 0.21250000409781933,
+          "query_slots_hit": 4
+        },
+        {
+          "chunk": "a",
+          "shortlist_score": -0.07500000298023224,
+          "query_slots_hit": 2
+        },
+        {
+          "chunk": "b",
+          "shortlist_score": -0.17499999701976776,
+          "query_slots_hit": 2
+        }
+      ]
+    },
+    {
+      "name": "shortlist-cuts",
+      "description": "Five chunks, a shortlist of two.",
+      "query_slots": 3,
+      "hits": [
+        [
+          {
+            "chunk": "d",
+            "score": 0.949999988079071
+          },
+          {
+            "chunk": "e",
+            "score": 0.4000000059604645
+          },
+          {
+            "chunk": "f",
+            "score": 0.30000001192092896
+          },
+          {
+            "chunk": "g",
+            "score": 0.20000000298023224
+          },
+          {
+            "chunk": "h",
+            "score": 0.10000000149011612
+          }
+        ],
+        [
+          {
+            "chunk": "e",
+            "score": 0.8999999761581421
+          },
+          {
+            "chunk": "d",
+            "score": 0.3499999940395355
+          },
+          {
+            "chunk": "g",
+            "score": 0.3100000023841858
+          }
+        ],
+        [
+          {
+            "chunk": "f",
+            "score": 0.8500000238418579
+          },
+          {
+            "chunk": "d",
+            "score": 0.33000001311302185
+          },
+          {
+            "chunk": "h",
+            "score": 0.11999999731779099
+          }
+        ]
+      ],
+      "shortlist": 2,
+      "expected": [
+        {
+          "chunk": "d",
+          "shortlist_score": 0.5433333317438761,
+          "query_slots_hit": 3
+        },
+        {
+          "chunk": "e",
+          "shortlist_score": 0.09999999403953552,
+          "query_slots_hit": 2
+        }
+      ]
+    },
+    {
+      "name": "negative-scores",
+      "description": "Negative cosines still beat a missing slot (-1).",
+      "query_slots": 2,
+      "hits": [
+        [
+          {
+            "chunk": "p",
+            "score": -0.5
+          },
+          {
+            "chunk": "q",
+            "score": -0.8999999761581421
+          }
+        ],
+        [
+          {
+            "chunk": "q",
+            "score": -0.20000000298023224
+          }
+        ]
+      ],
+      "shortlist": 2,
+      "expected": [
+        {
+          "chunk": "q",
+          "shortlist_score": -0.5499999895691872,
+          "query_slots_hit": 2
+        },
+        {
+          "chunk": "p",
+          "shortlist_score": -0.75,
+          "query_slots_hit": 1
+        }
+      ]
+    },
+    {
+      "name": "v1.3-query-0",
+      "description": "The first query of scoring.json's breadbowl-embed-v1.3 set against its model-made documents (chunks named after their position there): each query slot's 8 nearest document slots.",
+      "query_slots": 16,
+      "hits": [
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8895905017852783
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8852900266647339
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8746164441108704
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.869735062122345
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.845910906791687
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8415219187736511
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8253228068351746
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8214806318283081
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8813861012458801
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8784065246582031
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8664005994796753
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.860416054725647
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8271996378898621
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.820368230342865
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8169209361076355
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.801781952381134
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8659881949424744
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8634730577468872
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8477631211280823
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.84507817029953
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8297252655029297
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8119550943374634
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8092119097709656
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8073487281799316
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8544625639915466
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8491916060447693
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8483800888061523
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8437023758888245
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8288632035255432
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8226183652877808
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8223063945770264
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8209308981895447
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8674601316452026
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8586665987968445
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8541975617408752
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8532739877700806
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8328791856765747
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8265381455421448
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.790612518787384
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.7732831835746765
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8246001601219177
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8046668171882629
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8035298585891724
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8004708886146545
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7730730772018433
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7650551199913025
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.752973735332489
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7281058430671692
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8481235504150391
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.842215895652771
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.839898407459259
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.823292076587677
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8219050765037537
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8055404424667358
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7794635891914368
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7485551834106445
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8459771275520325
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8302440047264099
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8298958539962769
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8194478154182434
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8083111643791199
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7891582250595093
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7729141712188721
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7424901723861694
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.782182514667511
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7610681653022766
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.746556282043457
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7333006262779236
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7041581869125366
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7018883228302002
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.699641764163971
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.6955779194831848
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8138925433158875
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7913874387741089
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7900089025497437
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7851269841194153
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7574213147163391
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7470332384109497
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.740851104259491
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7217860817909241
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8658162355422974
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8652764558792114
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8558732271194458
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8409087657928467
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8396124839782715
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8308281302452087
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8033155798912048
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.7953778505325317
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.864254355430603
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8589516878128052
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8559210300445557
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8418063521385193
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8369429111480713
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8194208145141602
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.7885638475418091
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7831836938858032
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8876267075538635
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8834601044654846
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8702616691589355
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.869190514087677
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8449038863182068
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8343366980552673
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8289365172386169
+          },
+          {
+            "chunk": "document 3",
+            "score": 0.8145065307617188
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.7791380286216736
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.758751630783081
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7434535026550293
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7314114570617676
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7021288871765137
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7014933824539185
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.6970202922821045
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.6925994157791138
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8292871117591858
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.827587902545929
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8256935477256775
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8100704550743103
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8044713735580444
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.798439621925354
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7611689567565918
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7387275695800781
+          }
+        ],
+        [
+          {
+            "chunk": "document 0",
+            "score": 0.8461973071098328
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8414512872695923
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8402909636497498
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8292734622955322
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8183603882789612
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.8143565654754639
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.778657853603363
+          },
+          {
+            "chunk": "document 0",
+            "score": 0.7537185549736023
+          }
+        ]
+      ],
+      "shortlist": 3,
+      "expected": [
+        {
+          "chunk": "document 0",
+          "shortlist_score": 0.8466239459812641,
+          "query_slots_hit": 16
+        },
+        {
+          "chunk": "document 3",
+          "shortlist_score": -0.08765129372477531,
+          "query_slots_hit": 8
+        }
+      ]
+    }
+  ]
+}

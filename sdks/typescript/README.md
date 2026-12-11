@@ -10,6 +10,8 @@ background operations and bulk ingestion, including the model's raw data:
 - tokens with offsets
 - the tensors every score is computed from
 
+It also scores stored slot vectors on your own machine ([Scoring locally](#scoring-locally)).
+
 The client has no runtime dependencies and uses `fetch`. It runs on Node 18+, Bun, Deno and
 modern browsers, and ships as ESM and CJS with type declarations. Its types are generated from the
 OpenAPI contract.
@@ -27,17 +29,19 @@ Until the package is published on npm, build it from the repository and install 
 ```bash
 git clone https://github.com/BreadBowlAI/breadbowl-embed.git
 cd breadbowl-embed/sdks/typescript
-pnpm install && pnpm run build && npm pack     # writes breadbowl-0.2.1.tgz
+pnpm install && pnpm run build && npm pack     # writes breadbowl-0.3.0.tgz
 # then, in your project:
-npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-0.2.1.tgz
+npm install /path/to/breadbowl-embed/sdks/typescript/breadbowl-0.3.0.tgz
 ```
 
-**Compatibility.** 0.2.x of this client and of the Python client `breadbowl` (the same minor
-version covers the same contract) are generated from
+**Compatibility.** This client (0.2.x and 0.3.x) and the Python client `breadbowl` 0.2.x are
+generated from
 [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml), the public
 contract of the hosted API, release 1.3 (`info.version` 1.3.0, paths under `/v1`), including the
 402 `insufficient_credit` response. `SPEC_VERSION` and `SPEC_SHA256` identify that copy at run
-time. It does not work with the retired pre-release API that 0.1.x was built for.
+time. 0.3 adds [local scoring](#scoring-locally), tested against the model release
+`breadbowl-embed-v1.3`; its API calls are those of 0.2. It does not work with the retired
+pre-release API that 0.1.x was built for.
 
 > [!WARNING]
 > **Never put an account API key in a browser bundle.** Anyone who opens the page can read it and
@@ -411,6 +415,84 @@ How it is computed:
 Search can explain hits too (`include: ['explanation', 'attention']`); it gives only the query
 side, because an index keeps no document attention. Its scoring parameters are the index's
 `search_profile.scoring`.
+
+## Scoring locally
+
+Score queries against documents on your own machine, from their slot vectors, without a request
+per pair. For example, a feed that carries each item's vectors can be scored against standing
+queries as items arrive. The scorer computes the formula of the contract's `ScoringParameters`.
+[`conformance/scoring.json`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/conformance/scoring.json)
+pins its results, the library's `breadbowl_embed.score` computed in float64. Every implementation
+must be within 1e-5 of them. This scorer reads float32 and computes in float64, and is within 2e-8;
+the library's own float32 scoring is within 1.2e-7.
+
+Code that only scores stored vectors can import `breadbowl/scoring` instead of `breadbowl`. That
+entry holds the scorer and int8 storage, with no HTTP client, network or Node code; minified, it is
+about 10 KB. The package root exports the same names.
+
+```ts
+import { MODEL_DEFAULTS, Scorer, documentMatrix, queryMatrix, stackSlots } from 'breadbowl';
+
+// The model's dimensions and scoring parameters, from the Models API...
+const model = await client.models.get('breadbowl-embed-v1.3');
+const dims = model.representation.dimensions;
+const scorer = new Scorer(model.scoring_defaults);
+// ...or offline, for a model release this SDK version is tested against:
+// const { dimensions: dims, scoring_defaults } = MODEL_DEFAULTS['breadbowl-embed-v1.3'];
+
+const encode = async (input: string[], input_type: 'query' | 'document') =>
+  stackSlots((await client.encode({ model: model.id, input, input_type, include: ['routing', 'value'] })).data, dims);
+const queries = queryMatrix(await encode(['How do I rotate a key?'], 'query'), dims);
+const documents = documentMatrix(await encode(texts, 'document'), dims);
+
+scorer.pair(queries, 0, documents, 3);          // { routing, value, combined }; combined is the API's score
+scorer.routing(queries, 0, documents, 3);       // the routing score alone, about half the work
+const all = scorer.scoreAll(queries, documents); // Float64Arrays; pair (i, j) is at i * all.documents + j
+```
+
+- **Matrices.** `queryMatrix` and `documentMatrix` take float32 slots `{ routing, value }`, flat
+  `[rows, slots, dim]` Float32Arrays (the layout of the library's encodings). `stackSlots` builds
+  them from `encode` results, search hits with `encoding`, or stored chunks; float16 tensors, as
+  an index stores documents, widen to float32 exactly. The matrices copy the
+  vectors and L2-normalise what the formula needs: both slot kinds of a query, and the routing
+  slots of a document. A document's value slots stay raw, because their magnitudes are part of
+  the model. `concatMatrices` joins matrices of one kind.
+- **Scoring parameters.** `new Scorer(scoring)` takes `ScoringParameters`: the model's
+  `scoring_defaults`, an index's `search_profile.scoring`, or `MODEL_DEFAULTS[id].scoring_defaults`.
+  `routing_aggregation` is `logmeanexp` or `max` (`ROUTING_AGGREGATIONS`), the two that public
+  releases support.
+- **Speed.** A scorer keeps its working buffers, so its code allocates nothing per pair. `pair`
+  writes into `out` when you pass one. `routingAll` and `scoreAll` take
+  `{ queryRows, documentRows, out }`. For v1.3 (16 slots of 256), one core of an AMD Ryzen 9 7950X3D
+  with Node 24 scores about 45,000 pairs a second for routing alone and 22,000 for the full score.
+  Compute routing for every pair, then the full score only where routing comes near your bar.
+- **One representation.** Score only queries and documents of one representation (the same
+  `representation.id`). Vectors carry no id, so the scorer cannot check this; keep the id next to
+  them.
+
+int8 storage holds a v1.3 document in 8,256 bytes instead of 32,768:
+
+```ts
+import { documentMatrixFromInt8, quantizeInt8 } from 'breadbowl';
+
+const stored = quantizeInt8(slots, dims); // { layout: 'int8', routing, value, value_scale }
+const documents = documentMatrixFromInt8(stored, dims);
+```
+
+Layout `int8` (`INT8_LAYOUT`) stores the bytes of the library's `Index(storage="int8")` and of IMX
+feeds. Per vector, in float32, `scale = max|x| / 127` (1 for an all-zero vector) and
+`q = round_half_even(x / scale)`. Routing keeps no scale, because it is compared by cosine;
+`value_scale` holds one scale per value slot. `dequantizeInt8` reads the storage back as the
+library does. A different quantization would be a new layout with a new name, and the readers
+reject a layout they do not know. On the conformance vectors, int8 storage moves v1.3 scores by
+at most 6.4e-4.
+
+Wrong input throws:
+
+- `TypeError` for a wrong type: a Float64Array or a plain array where a Float32Array is needed, or
+  a document matrix where a query matrix is expected.
+- `RangeError` for a wrong shape, dimension or row number, an unsupported routing aggregation or
+  temperature, and a non-finite number. The message names the number's row, slot and index.
 
 ## Counters
 

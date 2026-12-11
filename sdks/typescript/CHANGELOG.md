@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.0
+
+Additive: local scoring. The calls to the API are unchanged; the contract is still
+`sdks/openapi/bb-embed.v1.yaml`, API release 1.3 (`info.version` 1.3.0). Tested against the
+hosted API release 1.3 and the model release `breadbowl-embed-v1.3`
+(`conformance/scoring.json`, version 1).
+
+Added:
+
+- Entry point `breadbowl/scoring`: the scorer and int8 storage alone, with no HTTP client, network
+  or Node code (about 10 KB minified). The package root exports the same names.
+- `Scorer` scores query–document pairs from their slot vectors on your own machine, with the
+  formula of the contract's `ScoringParameters`:
+  - `routing(q, qi, d, di)`, and `pair(q, qi, d, di, out?)` for `{ routing, value, combined }`
+    (`combined` is the API's `score`).
+  - Batched: `routingAll` and `scoreAll`, with `queryRows`, `documentRows` and `out`.
+  - It takes `ScoringParameters`, for example a model's `scoring_defaults`. `routing_aggregation`
+    is `logmeanexp` or `max` (`ROUTING_AGGREGATIONS`).
+  - It keeps its working buffers, so its code allocates nothing per pair.
+- `queryMatrix`, `documentMatrix`, `documentMatrixFromInt8` and `concatMatrices` build matrices
+  ready to score from flat float32 slots `[rows, slots, dim]`, normalised as the formula needs.
+  `stackSlots` builds the flat arrays from `encode` results, search hits and stored chunks.
+- int8 storage, layout `int8` (`INT8_LAYOUT`): `quantizeInt8` and `dequantizeInt8`. The bytes are
+  those of the library's `Index(storage="int8")`. Readers reject other layout names.
+- `MODEL_DEFAULTS` holds the dimensions and scoring defaults of each model release this version
+  is tested against, keyed by model id (`breadbowl-embed-v1.3`), for scoring offline.
+  `client.models.get(id)` reports the same values.
+- Types: `QueryMatrix`, `DocumentMatrix`, `PairScore`, `ScoreMatrix`, `BatchRows`,
+  `Float32Slots`, `Int8Slots`, `SlotDimensions`, `SlotTensors`, `ModelScoringDefaults` and
+  `RoutingAggregation`.
+- Scores are within 2e-8 of `conformance/scoring.json` (every implementation must be within
+  1e-5): the v1.3 set from float32, float16 and int8 storage, and four synthetic sets at other
+  dimensions. int8 bytes and scales, and float16 bytes from `encodeTensor`, equal the library's.
+  Wrong types, shapes, dimensions, rows and non-finite numbers throw `TypeError` or `RangeError`
+  with their location.
+
 ## 0.2.1
 
 No code changes. The first release published from GitHub Actions through npm trusted publishing,
