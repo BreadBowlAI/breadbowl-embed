@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from conftest import conformance_tool, read_conformance
 from breadbowl_embed import Embeddings, Index, SearchProfile, score
-from breadbowl_embed._search import coarse_candidates, search_slots_exact
+from breadbowl_embed._search import coarse_candidates, rank_documents_from_slot_hits, search_slots_exact
 from breadbowl_embed.config import canonical_json
 from breadbowl_embed.retrieval import PROFILES, bytes_per_document, resolve_profile
 
@@ -229,3 +230,41 @@ def test_faiss_backend_matches_torch():
     index = Index(docs, ids)
     for profile in ("paper", "default"):
         assert index.search(q, top_k=10, profile=profile, backend="faiss") == index.search(q, top_k=10, profile=profile)
+
+
+SHORTLIST = read_conformance("shortlist.json")
+needs_shortlist = pytest.mark.skipif(SHORTLIST is None, reason="conformance/shortlist.json is not available")
+
+
+@needs_shortlist
+def test_shortlist_fixture_is_current():
+    """conformance/shortlist.json is what tools/make_conformance.py writes."""
+    tool = conformance_tool()
+    assert tool.fixture_matches(SHORTLIST, tool.build_shortlist())
+
+
+@needs_shortlist
+@pytest.mark.parametrize("case", SHORTLIST["cases"] if SHORTLIST else [],
+                         ids=[c["name"] for c in SHORTLIST["cases"]] if SHORTLIST else [])
+def test_shortlist_reproduces_the_fixture(case):
+    """rank_documents_from_slot_hits, fed the case's hits, gives its chunks in order; the scores and counts
+    follow from the hits as the file defines them."""
+    chunks = sorted({hit["chunk"] for row in case["hits"] for hit in row})
+    position = {chunk: i for i, chunk in enumerate(chunks)}
+    assert len(case["hits"]) == case["query_slots"]
+    width = max(len(row) for row in case["hits"])
+    scores = np.full((len(case["hits"]), width), -np.inf, dtype=np.float32)
+    slot_ids = np.full(scores.shape, -1, dtype=np.int64)
+    owners = []
+    for q, row in enumerate(case["hits"]):
+        for j, hit in enumerate(row):
+            scores[q, j], slot_ids[q, j] = hit["score"], len(owners)
+            owners.append(position[hit["chunk"]])
+    order = rank_documents_from_slot_hits(scores, slot_ids, np.array(owners, dtype=np.int64), case["shortlist"])
+    assert [chunks[i] for i in order] == [e["chunk"] for e in case["expected"]]
+    tolerance = SHORTLIST["tolerance"]["shortlist_score"]
+    for e in case["expected"]:
+        best = [max((h["score"] for h in row if h["chunk"] == e["chunk"]), default=None) for row in case["hits"]]
+        assert e["query_slots_hit"] == sum(b is not None for b in best)
+        assert e["shortlist_score"] == pytest.approx(sum(-1.0 if b is None else b for b in best) / len(best),
+                                                     abs=tolerance)

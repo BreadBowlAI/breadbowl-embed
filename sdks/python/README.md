@@ -33,8 +33,8 @@ pip install "breadbowl[embed] @ git+..."   # the library bridge (pulls in torch)
 Once the package is published on PyPI: `pip install breadbowl` (or `"breadbowl[numpy]"`,
 `"breadbowl[embed]"`). Python 3.12 or newer.
 
-**Compatibility.** 0.2.x of this client and of the TypeScript client `breadbowl` (the same minor
-version covers the same contract) are generated from
+**Compatibility.** This client (0.2.x) and the TypeScript client `breadbowl` (0.2.x, and 0.3.x,
+which adds local scoring) are generated from
 [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml), the public
 contract of the hosted API, release 1.3 (`info.version` 1.3.0, paths under `/v1`), including the
 402 `insufficient_credit` response. `breadbowl.SPEC_VERSION` reports that version at run time. It

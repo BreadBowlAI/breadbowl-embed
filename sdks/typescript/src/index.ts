@@ -64,6 +64,28 @@ export { CodePointIndex, mergeOffsetRanges, sliceCodePoints, tokenSpans } from '
 export type { MergedRange, OffsetRange, TokenSpan } from './offsets.js';
 export { attentionMatrix, explanationScores, tokenAttribution } from './attribution.js';
 export type { AttributionOptions, Coupling, SpanWeight, TokenAttribution, TokenWeight } from './attribution.js';
+export {
+  MODEL_DEFAULTS,
+  ROUTING_AGGREGATIONS,
+  Scorer,
+  concatMatrices,
+  documentMatrix,
+  documentMatrixFromInt8,
+  queryMatrix,
+} from './scoring/scorer.js';
+export type {
+  BatchRows,
+  DocumentMatrix,
+  ModelScoringDefaults,
+  PairScore,
+  QueryMatrix,
+  RoutingAggregation,
+  ScoreMatrix,
+} from './scoring/scorer.js';
+export { INT8_LAYOUT, dequantizeInt8, quantizeInt8 } from './scoring/int8.js';
+export type { Int8Slots } from './scoring/int8.js';
+export { stackSlots } from './scoring/slots.js';
+export type { Float32Slots, SlotDimensions, SlotTensors } from './scoring/slots.js';
 export { parseCounter, parseCounters } from './counters.js';
 export type { CounterFields } from './counters.js';
 export * from './errors.js';

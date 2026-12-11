@@ -18,9 +18,9 @@ This repository contains the model implementation and local research tools, and 
 |---|---|---|
 | `breadbowl-embed` (Python, `import breadbowl_embed`) | Run the model yourself: encode, score, index and search locally with PyTorch. The rest of this README is about this package. | repository root ([`src/breadbowl_embed`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/src/breadbowl_embed)) |
 | `breadbowl` (Python, `import breadbowl`) | Call the hosted BreadBowl Embed API (`bb-embed`, release 1.3) over HTTP. Depends only on `httpx`; no model, no PyTorch. | [`sdks/python`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/python) |
-| `breadbowl` (TypeScript/JavaScript, npm) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
+| `breadbowl` (TypeScript/JavaScript, npm) | The same HTTP client for Node 18+, Bun, Deno and browsers. No runtime dependencies. It also scores stored slot vectors locally, with the library's formula and int8 storage. | [`sdks/typescript`](https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript) |
 
-The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). 0.2.x of both clients covers the same contract. Each SDK's README has its install and test commands.
+The types of both clients are generated from the API's OpenAPI contract, [`sdks/openapi/bb-embed.v1.yaml`](https://github.com/BreadBowlAI/breadbowl-embed/blob/main/sdks/openapi/bb-embed.v1.yaml). Both clients cover the same contract: the Python client 0.2.x and the TypeScript client 0.2.x and 0.3.x (0.3 adds local scoring). Each SDK's README has its install and test commands.
 
 ## Install
 

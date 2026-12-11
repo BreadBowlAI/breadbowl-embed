@@ -3,6 +3,24 @@
 All notable changes to `breadbowl-embed`, the Python library. The hosted-API SDKs in `sdks/` keep
 their own changelogs.
 
+## Unreleased
+
+The library's code is unchanged.
+
+### Added
+
+- `conformance/scoring.json`, written by `python tools/make_conformance.py scoring`. The library
+  is its reference; the SDKs, the hosted service and IMX check against it.
+  - It holds v1.3 query and document slot vectors with their float16 and int8 storage, and four
+    small synthetic sets at other dimensions.
+  - It pins the `routing_score`, `value_score` and `score` of every pair, for the routing
+    aggregations `logmeanexp` and `max`.
+  - `tests/test_scoring.py` checks that the library reproduces it: float32 scores within 1.2e-7,
+    float16 and int8 bytes exactly.
+- `conformance/shortlist.json`, written by `python tools/make_conformance.py shortlist`: the
+  document shortlist of the `routing_slot_hits` search profile, from per-query-slot hits.
+  `tests/test_retrieval.py` checks it.
+
 ## 0.3.0
 
 Local use and the hosted BreadBowl Embed API (release 1.3) are interchangeable. The library computes the

@@ -1,7 +1,7 @@
 {
   "name": "breadbowl",
-  "version": "0.2.1",
-  "description": "TypeScript client for the BreadBowl Embed HTTP API: encoding, reranking, managed indexes, search, operations and bulk ingestion, with the models' raw slot data.",
+  "version": "0.3.0",
+  "description": "TypeScript client for the BreadBowl Embed HTTP API: encoding, reranking, managed indexes, search, operations and bulk ingestion, with the models' raw slot data, and local scoring of stored slot vectors.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/BreadBowlAI/breadbowl-embed/tree/main/sdks/typescript#readme",
   "repository": {
@@ -39,6 +39,16 @@
       "require": {
         "types": "./dist/node.d.cts",
         "default": "./dist/node.cjs"
+      }
+    },
+    "./scoring": {
+      "import": {
+        "types": "./dist/scoring.d.ts",
+        "default": "./dist/scoring.js"
+      },
+      "require": {
+        "types": "./dist/scoring.d.cts",
+        "default": "./dist/scoring.cjs"
       }
     },
     "./package.json": "./package.json"
