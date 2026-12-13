@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "breadbowl"
-version = "0.2.0"
+version = "0.2.1"
 description = "Python client and CLI for the BreadBowl Embed API: encode, rerank, managed indexes, bulk ingestion and search."
 readme = "README.md"
 license = "Apache-2.0"

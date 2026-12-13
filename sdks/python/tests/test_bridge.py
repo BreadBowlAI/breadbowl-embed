@@ -298,6 +298,48 @@ def test_upsert_vectors(api: MockAPI, client: BreadBowl) -> None:
         )
 
 
+def test_upsert_vectors_from_another_model_are_refused_before_sending(
+    api: MockAPI, client: BreadBowl
+) -> None:
+    # Local vectors computed at another precision carry another model representation id (the
+    # compute dtype is part of it): searching with them is refused, and so is storing them.
+    routing, value = unit_slots(2)
+    index = LibraryRepresentation(REPRESENTATION_ID, MODEL_REPRESENTATION_ID)
+    other = Vectors(routing, value, "f" * 64)
+    with pytest.raises(ValueError, match="not comparable"):
+        client.indexes.documents.upsert_vectors(INDEX_ID, ["a", "b"], other, representation_id=index)
+    with pytest.raises(ValueError, match="not comparable"):
+        client.index(INDEX_ID).upsert_vectors(["a", "b"], other, representation_id=index)
+    assert api.requests == []
+    api.add(example("upsertDocuments"))
+    client.indexes.documents.upsert_vectors(
+        INDEX_ID, ["a", "b"], Vectors(routing, value, MODEL_REPRESENTATION_ID), representation_id=index
+    )
+    assert len(api.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_async_upsert_vectors_from_another_model_are_refused_before_sending(
+    api: MockAPI, aclient: AsyncBreadBowl
+) -> None:
+    routing, value = unit_slots(2)
+    index = LibraryRepresentation(REPRESENTATION_ID, MODEL_REPRESENTATION_ID)
+    with pytest.raises(ValueError, match="not comparable"):
+        await aclient.indexes.documents.upsert_vectors(
+            INDEX_ID, ["a", "b"], Vectors(routing, value, "f" * 64), representation_id=index
+        )
+    with pytest.raises(ValueError, match="not comparable"):
+        await aclient.index(INDEX_ID).upsert_vectors(
+            ["a", "b"], Vectors(routing, value, "f" * 64), representation_id=index
+        )
+    assert api.requests == []
+    api.add(example("upsertDocuments"))
+    await aclient.indexes.documents.upsert_vectors(
+        INDEX_ID, ["a", "b"], Vectors(routing, value, MODEL_REPRESENTATION_ID), representation_id=index
+    )
+    assert len(api.requests) == 1
+
+
 def test_upsert_with_precomputed_chunks_needs_the_representation(client: BreadBowl) -> None:
     routing, value = unit_slots(1)
     with pytest.raises(ValueError, match="representation_id"):
@@ -361,3 +403,5 @@ def test_real_library_embeddings_as_query_and_document_vectors(api: MockAPI, cli
     other = LibraryRepresentation(REPRESENTATION_ID, "0" * 64)
     with pytest.raises(ValueError, match="not comparable"):
         client.search(INDEX_ID, vectors=query, representation_id=other)
+    with pytest.raises(ValueError, match="not comparable"):
+        client.index(INDEX_ID).upsert_vectors(["a", "b", "c"], docs, representation_id=other)
