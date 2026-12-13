@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Unpack
 
 from . import _calls as calls
 from ._base import MAX_PREFER_WAIT, Call, RequestOptions
-from ._bridge import item_chunks
+from ._bridge import check_same_model, item_chunks
 from ._errors import OperationTimeoutError
 from ._generated import (
     ApiKeyScope,
@@ -133,6 +133,7 @@ class AsyncDocuments(_AsyncResource):
         idempotency_key: str | None = None,
         **options: Unpack[RequestOptions],
     ) -> AsyncOperation:
+        check_same_model(vectors, representation_id)
         ids = list(doc_ids)
         chunks = item_chunks(vectors, len(ids), dtype=vector_dtype)
         docs: list[dict[str, Any]] = []

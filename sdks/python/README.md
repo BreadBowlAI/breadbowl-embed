@@ -248,8 +248,10 @@ explicitly: a `"sha256:..."` string or any object with an `.id` attribute (such 
 `index.representation`, or a `breadbowl_embed.Representation` from library 0.3 on).
 
 ```python
-model = breadbowl_embed.BreadBowl.from_pretrained(...)
 index = client.indexes.get("support-articles")
+# Compute in the index's dtype (bfloat16 on the hosted service): the compute dtype is part of the
+# model's identity, and vectors computed in another one are refused.
+model = breadbowl_embed.BreadBowl.from_pretrained(..., dtype=index.representation.compute_dtype)
 
 local = model.encode_documents(texts)  # or numpy / torch [documents, slots, dim]
 client.index(index).upsert_vectors(doc_ids, local, representation_id=index.representation, texts=texts)
@@ -260,7 +262,9 @@ client.search(index, vectors=query, representation_id=index.representation, top_
 
 The SDK checks shapes and routing norms before sending, refuses a bare 64-hex model id where a
 representation id is expected, and refuses vectors whose model differs from the representation's
-when both say which model they come from. Mismatches found by the server raise
+when both say which model they come from, for searches and upserts alike. Library `Embeddings`
+and `index.representation` both say: a model loaded with another `dtype` (the default, `"native"`,
+is float32 for v1.3) is a different model to this check. Mismatches found by the server raise
 `RepresentationMismatchError` or `InvalidVectorsError`.
 
 `breadbowl.compute_representation_id(fields)` and `Representation.compute_id()` recompute a

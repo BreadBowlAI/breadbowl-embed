@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `upsert_vectors()` (sync and async) now refuses vectors whose model differs from the index
+  representation's, as `search(vectors=...)` already did, before sending anything. Library
+  vectors computed in another dtype were stored without an error: the server cannot tell, because
+  the request names the index's representation.
+- The library bridge example in the README loads the model in the index's compute dtype
+  (`dtype=index.representation.compute_dtype`). With the default dtype it wrote float32-computed
+  vectors to a bfloat16 index and then failed at the search.
+
 ## 0.2.0
 
 **Breaking: targets the hosted API of release 1.3** (`sdks/openapi/bb-embed.v1.yaml`,
